@@ -46,6 +46,10 @@ section { display: flex; flex-direction: column; gap: 0.75rem; }
 .mini-isa i { display: block; height: 0.55rem; background: var(--line); border-radius: 1px; }
 .mini-isa i.a { background: var(--left); opacity: 0.75; }
 .mini-isa i.b { background: var(--right); opacity: 0.75; }
+.mini-kern { display: flex; flex-direction: column; gap: 0.15rem; width: 100%; font-family: var(--font-mono); font-size: 0.64rem; line-height: 1.35; }
+.mini-kern .r { border: 1px solid var(--line); border-left: 3px solid var(--right); border-radius: 2px; padding: 0.05rem 0.4rem; }
+.mini-kern .r.cur { border-left-color: var(--left); }
+.mini-kern .gate { border-top: 1px dashed var(--muted); color: var(--muted); text-align: right; font-size: 0.58rem; line-height: 1.1; padding-top: 0.05rem; }
 .mini-cfg { width: 100%; height: 3.4rem; }
 .mini-cfg rect { fill: var(--bg); stroke: var(--line); }
 .mini-cfg rect.l { stroke: var(--left); }
@@ -167,6 +171,22 @@ section { display: flex; flex-direction: column; gap: 0.75rem; }
           <div class="text">
             <h3>ISA 比較：x86、ARM、RISC-V <span class="badge outline">系列</span></h3>
             <p>每篇挑一個設計上的取捨，例如編碼長度或呼叫慣例，看三個指令集各自選了什麼、換到了什麼。</p>
+          </div>
+        </a>
+      </li>
+      <li>
+        <a class="entry" href="linux-kernel/">
+          <div class="glyph" aria-hidden="true">
+            <div class="mini-kern">
+              <div class="r">read(fd, buf, n)</div>
+              <div class="gate">svc #0</div>
+              <div class="r">vfs_read</div>
+              <div class="r cur">schedule()</div>
+            </div>
+          </div>
+          <div class="text">
+            <h3>Linux kernel 怎麼運作 <span class="badge outline">系列</span></h3>
+            <p>從一般程式碰得到的地方一路往下，走到能自己寫 driver：system call、記憶體與排程、中斷與鎖、device tree、kernel module、I2C／SPI 與 camera driver、除錯。以最新的穩定版為準，arm64 和 x86-64 對照。</p>
           </div>
         </a>
       </li>

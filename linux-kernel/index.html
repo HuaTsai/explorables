@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux kernel 怎麼運作</title>
+<meta name="description" content="從一般程式碰得到的地方一路往下看 Linux kernel，走到能自己寫 driver：system call、行程、虛擬記憶體、排程、中斷、鎖、DMA、device tree、kernel module、I2C/SPI 與 V4L2 driver、除錯。以 Linux v7.3 為準，arm64 為主、x86-64 對照。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js"></script>
+<style>
+/* 這一頁特有的：系列目錄。 */
+.entries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); counter-reset: n; }
+.entries li { border-bottom: 1px solid var(--line); counter-increment: n; }
+.entry { display: flex; align-items: baseline; gap: 1rem; padding: 1.1rem 0; color: inherit; text-decoration: none; }
+.entry::before { content: counter(n, decimal-leading-zero); font-family: var(--font-mono); font-size: 0.85rem; color: var(--muted); flex: 0 0 2rem; }
+.entry:focus-visible { outline-offset: 4px; }
+.entry h2 { font-size: 1.1rem; line-height: 1.35; margin: 0; }
+.entry h2 .badge { margin-left: 0.3rem; vertical-align: 0.15em; }
+a.entry:hover h2 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.2em; }
+.entry p { margin: 0.25rem 0 0; color: var(--muted); font-size: 0.95rem; }
+.entry .text { flex: 1 1 16rem; min-width: 0; }
+.entry.todo h2 { color: var(--muted); }
+</style>
+</head>
+<body>
+<main class="page index">
+  <header>
+    <a class="back" href="../">← Explorables</a>
+    <h1><span class="mono">Linux kernel</span> 怎麼運作</h1>
+    <p class="lead">從一般程式碰得到的地方一路往下看 kernel，走到能自己寫 driver。前四篇站在程式這一側，看 kernel 怎麼替程式做事；中間三篇是寫 kernel 程式碼前的基本功：中斷、鎖、記憶體配置；後六篇是 driver 和實務：硬體怎麼被找到、怎麼編譯 kernel、寫 module、I2C／SPI 和 camera driver、除錯。每篇跟著一件具體的事走一趟，不從名詞清單開始。</p>
+    <p class="read-progress" data-read-progress></p>
+  </header>
+  <section class="prose">
+    <h2>這個系列的約定</h2>
+    <ul>
+      <li><strong>版本</strong>：以撰寫時最新的穩定版 Linux v7.3 為準。文中的函式名稱都在 v7.3 的原始碼裡核對過，原始碼連結指向 <a href="https://elixir.bootlin.com/linux/v7.3/source">elixir.bootlin.com</a> 上的 v7.3。kernel 內部的函式常常改名或搬家，用舊版 kernel 對照時，名稱可能不同，但流程通常一樣。</li>
+      <li><strong>架構</strong>：以 arm64 為主，x86-64 當對照。兩邊不同的地方會並排列出。</li>
+      <li><strong>前置知識</strong>：會讀 C，知道函式呼叫時參數放在暫存器裡。不熟的話可以先看<a href="../call-stack/">函式呼叫與 Stack</a>和<a href="../isa/calling-convention/">呼叫慣例</a>。</li>
+    </ul>
+  </section>
+  <ul class="entries">
+    <li>
+      <a class="entry" href="syscall/">
+        <div class="text">
+          <h2>一次 system call 走一趟</h2>
+          <p>跟著 <code>read()</code> 和 <code>ioctl()</code> 從程式一路走到硬體再回來：CPU 怎麼換到特權模式、kernel 怎麼查表找到對應的函式、資料還沒好時 task 怎麼睡著又被中斷叫醒。順便看清楚 kernel 是什麼。</p>
+        </div>
+      </a>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>一支程式怎麼跑起來 <span class="badge outline">待寫</span></h2>
+          <p>從 shell 打下指令到 <code>main</code> 開始執行：<code>fork</code> 複製出新的 task、<code>execve</code> 換掉整個位址空間、kernel 怎麼讀 ELF，再交給 dynamic loader。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>一次 page fault 走一趟 <span class="badge outline">待寫</span></h2>
+          <p>程式碰到還沒對應到實體記憶體的位址時發生什麼：page table、按需配置、copy-on-write，以及 <code>mmap</code> 怎麼把檔案和裝置記憶體接進位址空間。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>排程：哪個 task 在什麼時候跑 <span class="badge outline">待寫</span></h2>
+          <p>一顆 CPU 上的 task 怎麼輪流：EEVDF 排程器、wait queue、preemption，以及 PREEMPT_RT 為什麼對機器人和車用系統重要。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>中斷：從硬體訊號到 handler <span class="badge outline">待寫</span></h2>
+          <p>硬體送出中斷之後 CPU 做了什麼：中斷控制器、handler 能做和不能做的事、top half 和 bottom half，threaded IRQ 和 workqueue 怎麼選。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>並行與鎖 <span class="badge outline">待寫</span></h2>
+          <p>同一份資料被多顆 CPU 和中斷同時碰到時怎麼保護：spinlock、mutex、RCU 各用在什麼情境，以及在 atomic context 裡為什麼不能睡。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>kernel 裡的記憶體配置與 DMA <span class="badge outline">待寫</span></h2>
+          <p>driver 要記憶體時用什麼：<code>kmalloc</code>、<code>vmalloc</code>、GFP flags 的差別，以及讓硬體直接讀寫的 DMA buffer 怎麼配置、怎麼和 cache 打交道。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>kernel 怎麼知道有哪些硬體 <span class="badge outline">待寫</span></h2>
+          <p>開機時 device tree 描述板子上的硬體，kernel 怎麼用 <code>compatible</code> 字串把 device 和 driver 配對、呼叫 <code>probe</code>。x86 上對應的 ACPI 一併對照。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>編譯和部署 kernel <span class="badge outline">待寫</span></h2>
+          <p>Kconfig 選項、交叉編譯 arm64 的 kernel 和 device tree、Yocto 的 kernel recipe，以及 bootloader 怎麼把控制權交給 kernel。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>第一個 kernel module <span class="badge outline">待寫</span></h2>
+          <p>寫一個 out-of-tree module：Kbuild、<code>module_init</code>、character device 和 <code>file_operations</code>，自己實作第一篇看過的 <code>read</code> 和 <code>ioctl</code>。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>I2C、SPI 感測器 driver <span class="badge outline">待寫</span></h2>
+          <p>把一顆真實的感測器接上 kernel：<code>i2c_driver</code>、regmap、GPIO、clock 和 regulator，以及 device tree 裡要寫什麼。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>V4L2 camera driver <span class="badge outline">待寫</span></h2>
+          <p>一張影像從 sensor 到 <code>/dev/video0</code>：sensor subdev、videobuf2、media controller，接上站內的<a href="../v4l2-formats/">V4L2 影像格式</a>那一頁。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>除錯與追蹤 <span class="badge outline">待寫</span></h2>
+          <p>kernel 出問題時怎麼查：printk 和 dynamic debug、看懂 oops、用 ftrace 追函式呼叫、用 perf 和 eBPF 量測效能。</p>
+        </div>
+      </div>
+    </li>
+  </ul>
+</main>
+</body>
+</html>

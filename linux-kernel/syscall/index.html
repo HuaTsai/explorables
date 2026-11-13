@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一次 system call 走一趟</title>
+<meta name="description" content="跟著 read() 和 ioctl() 從程式走到硬體再回來：CPU 怎麼切到特權模式、kernel 怎麼查表找到函式、資料還沒好時 task 怎麼睡著又被中斷叫醒。以 Linux v7.3 為準，arm64 和 x86-64 對照。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
+<style>
+/* Layout: one reading column. Step-by-step workbench: scenario presets, an architecture switch, the C program,
+   the stepper, then three panels: the step list (highlighted per step, unused steps dimmed), the layer stack
+   from the program down to the hardware (current layer marked, visited layers tinted, the privilege boundary
+   drawn between libc and the kernel entry) with a CPU strip under it, and the registers and task state. */
+table.cmp { min-width: 34rem; }
+.modes { margin-bottom: 0; }
+
+.work.sys { grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr) minmax(0, 0.85fr); }
+.work.sys .pseudo .pl { white-space: pre-wrap; padding-left: calc(0.3rem + 4ch); text-indent: -4ch; }
+.work.sys .pseudo .pl.cm { opacity: 0.45; }
+
+.layers { list-style: none; margin: 0; padding: 0.5rem 0.6rem; display: flex; flex-direction: column; gap: 0.25rem; }
+.layer { border: 1px solid var(--line); border-radius: 3px; padding: 0.25rem 0.55rem; font-size: 0.8rem; line-height: 1.45; }
+.layer .nm { font-weight: 700; }
+.layer .dir { font-family: var(--font-mono); font-size: 0.66rem; color: var(--muted); margin-left: 0.4rem; overflow-wrap: anywhere; }
+.layer .fn { display: block; font-family: var(--font-mono); font-size: 0.7rem; color: var(--muted); overflow-wrap: anywhere; min-height: 1.2em; }
+.layer.seen { border-color: var(--hit); background: var(--hit-soft); }
+.layer.cur { border-color: var(--ink); background: var(--mark); }
+.layer.cur .fn { color: var(--ink); font-weight: 600; }
+.layer.off { opacity: 0.4; }
+.gate { display: flex; justify-content: space-between; gap: 0.5rem; margin: 0.2rem 0; padding-top: 0.15rem; border-top: 2px dashed var(--muted); font-family: var(--font-mono); font-size: 0.66rem; color: var(--muted); }
+.gate.cross { border-top-color: var(--ink); color: var(--ink); font-weight: 600; }
+
+.cpu { display: flex; flex-wrap: wrap; gap: 0.25rem; padding: 0.5rem 0.6rem; }
+.cpu span { font-size: 0.72rem; padding: 0.05rem 0.4rem; border: 1px solid var(--line); border-radius: 3px; color: var(--muted); }
+.cpu span.cur { background: var(--mark); color: var(--ink); border-color: var(--ink); }
+
+.regs { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.2rem 0.6rem; margin: 0; padding: 0.6rem 0.75rem; font-size: 0.78rem; align-items: baseline; }
+.regs dt { color: var(--muted); }
+.regs dt code { color: var(--ink); }
+.regs dd { margin: 0; padding: 0 0.3rem; border-radius: 3px; font-family: var(--font-mono); font-size: 0.74rem; overflow-wrap: anywhere; }
+.regs dd.chg { background: var(--hit-soft); }
+.prog { overflow-x: auto; }
+.prog b { color: var(--ink); }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← Linux kernel 怎麼運作</a>
+    <h1>一次 <span class="mono">system call</span> 走一趟</h1>
+    <p class="lead">程式呼叫 <code>read()</code>，資料就出現在 buf 裡。中間 CPU 換了一次身分、kernel 查了一張表，運氣不好還要睡一覺，等硬體用中斷把它叫醒。這一篇跟著一次 <code>read()</code> 和一次 <code>ioctl()</code> 從程式一路走到硬體再回來，順便看清楚 kernel 是什麼：它不是在旁邊一直跑的另一個程式，而是被叫進來才執行的一段程式碼。</p>
+  </header>
+
+  <section class="prose">
+    <h2>程式為什麼不能自己讀硬碟</h2>
+    <p>CPU 有特權等級。arm64 叫 <span class="term" data-def="Exception Level。arm64 的特權等級：EL0 跑一般程式，EL1 跑作業系統 kernel，EL2 跑 hypervisor，EL3 跑最底層的韌體。數字越大權限越高。">exception level</span>：一般程式跑在 EL0，kernel 跑在 EL1。x86-64 叫 ring：一般程式在 ring 3，kernel 在 ring 0。跑在 EL0 的程式有三件事做不到：</p>
+    <ul>
+      <li>執行特權指令，例如關掉中斷、換掉 page table。</li>
+      <li>讀寫標成 kernel 專用的記憶體。kernel 的程式和資料就在同一個位址空間的上半部，但 page table 裡標了「EL0 不准碰」。</li>
+      <li>碰硬體。磁碟控制器、相機介面這些裝置的暫存器，只對應在 kernel 的位址上。</li>
+    </ul>
+    <p>硬要做的話，CPU 會當場觸發例外，交給 kernel 處理，結果通常是程式被砍掉，收到 SIGSEGV 或 SIGILL。所以一般程式不能直接讀磁碟，也碰不到別的程式的記憶體。這不是 C 語言或 libc 的限制，是 CPU 硬體擋的。</p>
+  </section>
+
+  <section class="prose">
+    <h2>唯一的門：system call</h2>
+    <p>程式要請 kernel 做事，只有一個辦法：執行一條「故意製造例外」的指令，arm64 是 <code>svc #0</code>，x86-64 是 <code>syscall</code>。這條指令會讓 CPU 切到特權模式，並跳到 kernel 事先設好的固定入口。程式不能決定跳去哪裡，只能在暫存器裡留下一個號碼，說明「我要哪一項服務」，再附上最多六個參數。這就是 <span class="term" data-def="程式請 kernel 代辦事情的正式管道。用一條特殊指令進入 kernel 的固定入口，以號碼指定要哪一項服務，例如 read、write、ioctl。">system call</span>。</p>
+    <p>號碼和參數放在哪些暫存器，是 kernel 和程式之間的約定，每個架構不同：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th>arm64</th><th>x86-64</th></tr></thead>
+      <tbody>
+        <tr><td class="name">進 kernel 的指令</td><td><code>svc #0</code></td><td><code>syscall</code></td></tr>
+        <tr><td class="name">syscall 號碼</td><td><code>x8</code></td><td><code>rax</code></td></tr>
+        <tr><td class="name">參數 1～6</td><td><code>x0</code>～<code>x5</code></td><td><code>rdi</code>、<code>rsi</code>、<code>rdx</code>、<code>r10</code>、<code>r8</code>、<code>r9</code></td></tr>
+        <tr><td class="name">回傳值</td><td><code>x0</code></td><td><code>rax</code></td></tr>
+        <tr><td class="name"><code>read</code> 的號碼</td><td class="num">63</td><td class="num">0</td></tr>
+        <tr><td class="name"><code>ioctl</code> 的號碼</td><td class="num">29</td><td class="num">16</td></tr>
+        <tr><td class="name">回到程式的指令</td><td><code>eret</code></td><td><code>sysretq</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>對照<a href="../../isa/calling-convention/">一般函式的呼叫慣例</a>會發現，參數幾乎放在同一組暫存器：arm64 的函式參數本來就在 <code>x0</code>～<code>x7</code>，x86-64 的前三個在 <code>rdi</code>、<code>rsi</code>、<code>rdx</code>。唯一的例外是 x86-64 的第 4 個參數：函式呼叫用 <code>rcx</code>，syscall 改用 <code>r10</code>，因為 <code>syscall</code> 指令會拿 <code>rcx</code> 存返回位址。所以 libc 包裝 syscall 時幾乎不用搬參數，主要的工作就是填號碼。<span class="sn">兩邊號碼不同，是因為 x86-64 沿用了自己早年的表，而 arm64 用的是 kernel 給新架構的共用表（RISC-V、LoongArch 也用這張），連 <code>open</code> 都沒有，只有 <code>openat</code>。</span></p>
+    <p>回傳值也有約定：成功時是結果（例如讀到幾個 byte），失敗時是 −1 到 −4095 之間的負數，代表錯誤碼。libc 看到這種負數，就把它轉正放進 <code>errno</code>，再回傳 −1 給程式。</p>
+  </section>
+
+  <section class="prose">
+    <h2>kernel 是被叫進來的程式碼</h2>
+    <p>很多人把 kernel 想成「在背景一直跑的一個大程式」。比較準確的說法是：kernel 是一段平常不在執行的程式碼，CPU 只有在下面這幾種情況才會進到 EL1 去跑它：</p>
+    <ul>
+      <li><strong>system call</strong>：程式主動要求。</li>
+      <li><strong>例外</strong>：程式做了 CPU 不允許或需要協助的事，例如碰到還沒對應實體記憶體的位址（page fault）。</li>
+      <li><strong>中斷</strong>：硬體喊一聲，例如磁碟讀完了、網路卡收到封包、計時器到點。</li>
+      <li><strong>kernel thread</strong>：kernel 自己開的幾個 task，例如處理背景工作的 kworker。</li>
+    </ul>
+    <p>從 system call 進來時，kernel 是<strong>以呼叫者的身分</strong>在跑：用的是這個 <span class="term" data-def="kernel 排程的基本單位，一個 thread 就是一個 task。每個 task 有自己的 task_struct，記錄狀態、開了哪些檔案、用哪份位址空間等等。">task</span> 自己的 <span class="term" data-def="每個 task 在 kernel 裡專用的一塊 stack，和程式自己的 user stack 分開。arm64 和 x86-64 預設 16 KB。task 在 kernel 裡呼叫函式、睡覺時，呼叫紀錄都留在這裡。">kernel stack</span>，kernel 裡的 <code>current</code> 指向它。所以當 kernel 在 system call 裡需要等硬體時，睡著的是這個 task，不是整顆 CPU；CPU 可以馬上拿去跑別人。</p>
+    <p>另一個要先知道的概念是「一切皆檔案」。<code>open()</code> 回傳的 fd 只是一個小整數，kernel 用它在這個 process 的檔案表裡找到一個 <span class="term" data-def="kernel 裡代表「一個打開的檔案」的結構。記著讀寫位置、打開的模式，以及最重要的 f_op。">struct file</span>。<code>struct file</code> 裡有一個 <span class="term" data-def="file_operations。一張函式指標表：read、write、ioctl、mmap 等等各由哪個函式實作。打開檔案時，由檔案所在的檔案系統或裝置的 driver 填好。">f_op</span>，記著這個檔案的 read、ioctl 等操作分別由哪個函式負責。一般檔案的 f_op 來自 ext4 這類檔案系統，<code>/dev/video0</code> 的 f_op 來自 V4L2，pipe 和 socket 也各有自己的。<code>read()</code> 對所有東西都能用，靠的就是這一層轉接，它叫 <span class="term" data-def="Virtual File System。kernel 裡處理檔案相關 system call 的共通層：找 fd、檢查權限和參數，再透過 f_op 交給真正的實作。">VFS</span>。</p>
+  </section>
+
+  <section class="prose">
+    <h2>整條路寫成步驟</h2>
+    <p>不管是讀檔還是對相機下 ioctl，路線都是同一個骨架。資料已經準備好時，第 8、9 步會跳過；參數有問題時，第 6 步就直接回頭。</p>
+<pre class="code">1   程式呼叫 libc 的 read()、ioctl() 等函式，跟呼叫一般函式一樣
+2   libc 把 syscall 號碼放進約定的暫存器，執行陷入指令
+3   CPU 切到特權模式，跳到 kernel 的入口，換成這個 task 的 kernel stack
+4   入口把 user 的暫存器全部存進 pt_regs
+5   用號碼查 syscall 表，呼叫對應的 sys_ 函式
+6   檢查參數：fd 有沒有打開、buf 是不是 user 的位址
+7   從 struct file 找到 f_op，交給檔案系統或 driver
+8   資料還沒好：把自己標成睡眠，呼叫 schedule() 讓出 CPU
+9   硬體做完發出中斷，處理程式把等待的 task 叫醒
+10  copy_to_user：把結果複製到 user 的記憶體
+11  回傳值寫進 pt_regs，還原暫存器，回到 user
+12  libc 檢查回傳值：負數就設 errno、回傳 -1</pre>
+  </section>
+
+  <section class="bench" aria-label="逐步執行">
+    <div class="row presets" id="presets"><span class="lbl">情境</span></div>
+    <div class="row presets" id="archs"><span class="lbl">架構</span></div>
+    <div class="row"><pre class="code prog" id="prog"></pre></div>
+
+    <div class="row">
+      <div class="controls" data-stepper>
+        <button type="button" data-step="reset">重來</button>
+        <button type="button" data-step="prev">上一步</button>
+        <button type="button" data-step="next" class="primary">下一步</button>
+        <button type="button" data-step="play">播放</button>
+        <input type="range" min="0" max="0" value="0" aria-label="步驟">
+        <span class="count"></span>
+      </div>
+    </div>
+
+    <div class="row work sys">
+      <div class="panel">
+        <div class="panel-head"><span>步驟</span><span class="sub">淡色是這個情境用不到的</span></div>
+        <pre class="pseudo" id="pseudo"></pre>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>走到哪一層</span><span class="sub">綠色是走過的</span></div>
+        <ul class="layers" id="layers"></ul>
+        <div class="panel-head"><span>CPU 正在跑</span></div>
+        <div class="cpu" id="cpu"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>暫存器與狀態</span></div>
+        <dl class="regs" id="regs"></dl>
+      </div>
+    </div>
+
+    <div class="row"><p class="say" id="say" aria-live="polite"></p></div>
+  </section>
+
+  <section class="prose">
+    <h2>睡覺的是 task，不是 CPU</h2>
+    <p>workbench 裡「要從磁碟讀」和「等下一張影像」兩個情境，中間都有一段「別的程式」。這是 kernel 處理等待的方式：task 把自己掛到某個 <span class="term" data-def="一串「正在等某件事」的 task。等的事情發生時，負責的程式碼呼叫 wake_up，把串上的 task 改成可執行。">wait queue</span> 上，把狀態改成睡眠，呼叫 <code>schedule()</code>。scheduler 看到它在睡，就把 CPU 交給別人。等的事情發生時，通常是硬體發出中斷，處理程式呼叫 <code>wake_up</code>，task 變回可執行，之後輪到它時，從 <code>schedule()</code> 那一行繼續往下跑。</p>
+    <p>所以等 I/O 不花 CPU。如果改用迴圈一直問「好了沒」（busy waiting），在等的這段時間 CPU 就會被白白燒掉。</p>
+    <p>睡眠有兩種，<code>ps</code> 的 STAT 欄看得出來：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>STAT</th><th>kernel 裡的狀態</th><th>典型情況</th><th>能被訊號叫醒嗎</th></tr></thead>
+      <tbody>
+        <tr><td class="name">R</td><td><code>TASK_RUNNING</code></td><td>正在跑，或可以跑、在排隊等 CPU</td><td>不需要</td></tr>
+        <tr><td class="name">S</td><td><code>TASK_INTERRUPTIBLE</code></td><td>等相機、等網路、<code>sleep</code></td><td>可以，任何訊號都會讓它醒來，system call 回傳被中斷</td></tr>
+        <tr><td class="name">D</td><td><code>TASK_UNINTERRUPTIBLE</code>、<code>TASK_KILLABLE</code></td><td>等磁碟 I/O、等 driver 完成某件不能半途放棄的事</td><td>不行；<code>TASK_KILLABLE</code> 只接受會殺掉程式的訊號</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>D 狀態要特別留意。如果 driver 等的硬體永遠不回應，task 就會一直停在 D，連 <code>kill -9</code> 都可能叫不醒。看到程式卡在 D，通常表示問題在 kernel 或硬體那一層，不在程式本身。<code>ps</code> 的 WCHAN 欄會顯示它停在哪個 kernel 函式，是很好的第一個線索。</p>
+    <p>反過來，<strong>中斷處理程式不能睡</strong>。它不是一個 task，只是借用 CPU 處理一下，沒有自己的 kernel stack 可以停下來等，也沒有人會去叫醒它。所以 workbench 裡中斷那幾步只做最短的事：標記完成、叫醒等待的 task，然後馬上結束，真正的後續工作交給被叫醒的 task 自己做。</p>
+  </section>
+
+  <section class="prose">
+    <h2>read 搬資料，ioctl 搬「單子」</h2>
+    <p><code>read()</code> 的意思很固定：從檔案的目前位置讀 n 個 byte 到 buf。<code>ioctl()</code> 則是「其他所有事情」的出口，第二個參數是指令碼，第三個參數的意義由 driver 決定。調相機曝光、問網卡速度、取下一張影像，都是 ioctl。</p>
+    <p>指令碼不是隨便編的數字，它把四個資訊打包在 32 個 bit 裡。拿 workbench 裡的 <code>VIDIOC_DQBUF</code> 來拆：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>bit</th><th>欄位</th><th><code>0xc0585611</code> 的值</th><th>意思</th></tr></thead>
+      <tbody>
+        <tr><td class="num">31–30</td><td>方向</td><td class="num">3</td><td>讀寫都有：kernel 要先讀參數，做完再寫回</td></tr>
+        <tr><td class="num">29–16</td><td>參數大小</td><td class="num">0x058 = 88</td><td><code>struct v4l2_buffer</code> 在 64 位元系統上是 88 bytes</td></tr>
+        <tr><td class="num">15–8</td><td>類別</td><td class="num">0x56 = 'V'</td><td>V4L2 的指令都用 'V'</td></tr>
+        <tr><td class="num">7–0</td><td>編號</td><td class="num">0x11 = 17</td><td>V4L2 裡第 17 號指令</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>標頭檔裡寫的是 <code>_IOWR('V', 17, struct v4l2_buffer)</code>，巨集算出這個數字。因為方向和大小都編在指令碼裡，V4L2 的 <code>video_usercopy</code> 不用認得每一個指令，也能幫所有指令統一做 <code>copy_from_user</code> 和 <code>copy_to_user</code>。</p>
+    <p>兩種呼叫最大的差別在於<strong>搬了什麼</strong>：</p>
+    <ul>
+      <li><code>read()</code> 由 kernel 把資料本身複製進你的 buf。檔案 4 KB 就複製 4 KB。</li>
+      <li>相機的 <code>VIDIOC_DQBUF</code> 只複製 88 bytes 的 <code>struct v4l2_buffer</code>，告訴你「第幾塊 buffer 好了、多長、什麼時候拍的」。影像本身是 DMA 直接寫進一塊程式事先用 <code>mmap</code> 對應好的記憶體，一個像素都沒有經過 CPU 複製。每秒幾十張、每張幾 MB 的影像，這個差別就很重要。影像在那塊記憶體裡怎麼排，可以看<a href="../../v4l2-formats/">V4L2 影像格式</a>那一頁。</li>
+    </ul>
+    <p><code>copy_to_user</code> 和一般的 <code>memcpy</code> 不同，它要假設目的地可能是壞的：還沒對應實體記憶體、已經被釋放，甚至是程式故意亂填的。碰到這種位址，CPU 會觸發 page fault，kernel 查一張例外表，發現出事的是 <code>copy_to_user</code> 裡的指令，就改成讓它回傳錯誤，而不是把整個 kernel 弄當。workbench 的「傳 kernel 位址當 buf」情境更早就被擋下：<code>access_ok</code> 一看位址落在 kernel 的範圍，連複製都不試。<span class="sn">arm64 還多一層保護：PAN（Privileged Access Never）讓 kernel 平常連讀 user 的記憶體都會出錯，<code>copy_to_user</code> 改用 <code>sttr</code> 這類「以 EL0 的權限存取」的指令。x86-64 的對應功能叫 SMAP。這樣 kernel 的 bug 就比較難被騙去讀寫 user 的資料。</span></p>
+  </section>
+
+  <section class="prose">
+    <h2>用這一趟回頭看 kernel 的地圖</h2>
+    <p>一次 <code>read()</code> 經過的地方，幾乎就是 kernel 原始碼最上層的幾個目錄：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>子系統</th><th>這一趟碰到的地方</th><th>原始碼</th></tr></thead>
+      <tbody>
+        <tr><td class="name">架構相關的入口</td><td>例外向量、<code>pt_regs</code>、syscall 表</td><td><a href="https://elixir.bootlin.com/linux/v7.3/source/arch/arm64/kernel/syscall.c"><code>arch/arm64/kernel/</code></a>、<a href="https://elixir.bootlin.com/linux/v7.3/source/arch/x86/entry/syscall_64.c"><code>arch/x86/entry/</code></a></td></tr>
+        <tr><td class="name">VFS</td><td>fd → <code>struct file</code> → <code>f_op</code></td><td><a href="https://elixir.bootlin.com/linux/v7.3/source/fs/read_write.c"><code>fs/read_write.c</code></a>、<a href="https://elixir.bootlin.com/linux/v7.3/source/fs/ioctl.c"><code>fs/ioctl.c</code></a></td></tr>
+        <tr><td class="name">記憶體管理</td><td>page cache、folio、預讀</td><td><a href="https://elixir.bootlin.com/linux/v7.3/source/mm/filemap.c"><code>mm/filemap.c</code></a></td></tr>
+        <tr><td class="name">檔案系統</td><td>算出資料在磁碟的哪裡</td><td><a href="https://elixir.bootlin.com/linux/v7.3/source/fs/ext4/readpage.c"><code>fs/ext4/</code></a></td></tr>
+        <tr><td class="name">block 層</td><td>排序、合併讀寫請求</td><td><code>block/</code></td></tr>
+        <tr><td class="name">driver</td><td>儲存裝置、V4L2、videobuf2</td><td><a href="https://elixir.bootlin.com/linux/v7.3/source/drivers/media/common/videobuf2/videobuf2-core.c"><code>drivers/</code></a></td></tr>
+        <tr><td class="name">中斷</td><td>硬體完成的通知</td><td><code>kernel/irq/</code>、<code>drivers/irqchip/</code></td></tr>
+        <tr><td class="name">scheduler</td><td>睡眠、喚醒、換人跑</td><td><code>kernel/sched/</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>這些子系統彼此是直接呼叫函式，全部跑在 EL1、共用同一個位址空間。這種設計叫 <span class="term" data-def="整塊式核心。檔案系統、driver、網路等全部在 kernel 的特權模式和位址空間裡執行，彼此直接呼叫函式。相對的是 microkernel，把 driver 等放到獨立的 user space 程式裡，靠傳訊息溝通。">monolithic kernel</span>：好處是快，從 VFS 到 driver 只是一連串函式呼叫；代價是任何一個 driver 的 bug 都能弄壞整個 kernel，沒有牆擋著。kernel 的程式碼有一大半是 driver，所以出問題的地方也常常在 driver。</p>
+  </section>
+
+  <section class="prose">
+    <h2>自己看</h2>
+    <p><code>strace</code> 會把程式做的每一個 system call 印出來，包括參數和回傳值。用它讀一個 14 bytes 的檔案（在 x86-64 的 Ubuntu 上實際跑出來的輸出，只留跟 notes.txt 有關的行）：</p>
+<pre class="code">$ strace -e trace=openat,read head -c 4096 notes.txt
+openat(AT_FDCWD, "notes.txt", O_RDONLY) = 3
+read(3, "hello, kernel\n", 4096)        = 14
+read(3, "", 4082)                       = 0</pre>
+    <p>第一個 <code>read</code> 要 4096 bytes，檔案只有 14 bytes，所以回傳 14。<code>head</code> 接著再讀一次，回傳 0，表示讀到檔尾。這正是回傳值約定的用法：回傳的是「實際讀到幾個 byte」，不保證等於要求的數量。</p>
+    <p>看一個正在睡的程式停在哪裡，可以用 <code>ps</code> 的 STAT 和 WCHAN 欄：</p>
+<pre class="code">$ sleep 30 &amp;
+$ ps -o pid,stat,wchan:22,cmd -p $!
+    PID STAT WCHAN                  CMD
+  22323 S    hrtimer_nanosleep      sleep 30</pre>
+    <p><code>sleep</code> 在 S 狀態，停在 kernel 的 <code>hrtimer_nanosleep</code> 裡，等計時器的中斷把它叫醒，跟 workbench 裡等相機是同一種睡法。想看 kernel 內部完整的函式呼叫順序，可以用 ftrace 的 function_graph（例如 <code>trace-cmd record -p function_graph -g ksys_read</code>），需要 root 權限。</p>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>程式碰不到硬體，是 CPU 的特權等級擋的；system call 是唯一的門：一條陷入指令加上一個號碼。進門之後，kernel 以呼叫者的身分執行，存好暫存器、查表找到函式、檢查每一個參數，再透過 <code>struct file</code> 的 <code>f_op</code> 把工作交給檔案系統或 driver。資料還沒好時，睡著的是 task，CPU 去跑別人，硬體做完用中斷把它叫醒。kernel 不是在旁邊一直跑的程式，而是被 system call、例外和中斷叫進來才執行的程式碼。</p>
+    <p>這一頁省略了不少東西：多顆 CPU 同時進 kernel 時要怎麼互相協調、system call 被訊號打斷後怎麼重新開始、seccomp 這類在入口過濾 system call 的機制、完全不進 kernel 就能拿到時間的 vDSO，以及把 system call 批次送進 kernel 的 io_uring。函式呼叫本身怎麼用 stack，可以回頭看<a href="../../call-stack/">函式呼叫與 Stack</a>。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+
+  <p class="foot">來源：Linux v7.3 原始碼（<code>arch/arm64/kernel/entry.S</code>、<code>entry-common.c</code>、<code>syscall.c</code>；<code>arch/x86/entry/entry_64.S</code>、<code>syscall_64.c</code>；<code>fs/read_write.c</code>、<code>fs/ioctl.c</code>、<code>fs/ext4/readpage.c</code>；<code>mm/filemap.c</code>；<code>drivers/media/v4l2-core/v4l2-ioctl.c</code>；<code>drivers/media/common/videobuf2/videobuf2-core.c</code>；<code>include/uapi/asm-generic/ioctl.h</code>）；man page syscall(2)；Arm Architecture Reference Manual for A-profile（ARM DDI 0487）的 AArch64 例外模型；Intel SDM 第 2B 卷 SYSCALL 指令；Linux Media Infrastructure userspace API 的 VIDIOC_QBUF、VIDIOC_DQBUF。</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+const RULES = [
+  '程式呼叫 libc 的 read()、ioctl() 等函式，跟呼叫一般函式一樣',
+  'libc 把 syscall 號碼放進約定的暫存器，執行陷入指令',
+  'CPU 切到特權模式，跳到 kernel 的入口，換成這個 task 的 kernel stack',
+  '入口把 user 的暫存器全部存進 pt_regs',
+  '用號碼查 syscall 表，呼叫對應的 sys_ 函式',
+  '檢查參數：fd 有沒有打開、buf 是不是 user 的位址',
+  '從 struct file 找到 f_op，交給檔案系統或 driver',
+  '資料還沒好：把自己標成睡眠，呼叫 schedule() 讓出 CPU',
+  '硬體做完發出中斷，處理程式把等待的 task 叫醒',
+  'copy_to_user：把結果複製到 user 的記憶體',
+  '回傳值寫進 pt_regs，還原暫存器，回到 user',
+  'libc 檢查回傳值：負數就設 errno、回傳 -1',
+];
+
+const ARCH = {
+  arm64: {
+    key: 'arm64', name: 'arm64', insn: 'svc #0', nrReg: 'x8', args: ['x0', 'x1', 'x2'], retReg: 'x0',
+    user: 'EL0', kern: 'EL1', nr: { read: 63, ioctl: 29 }, entryDir: 'arch/arm64/kernel/',
+    sys: { read: '__arm64_sys_read', ioctl: '__arm64_sys_ioctl' },
+    buf: '0x0000ffffc93e2a40', vbuf: '0x0000ffffc93e2b00', kaddr: '0xffff000004a3c000',
+  },
+  x86: {
+    key: 'x86', name: 'x86-64', insn: 'syscall', nrReg: 'rax', args: ['rdi', 'rsi', 'rdx'], retReg: 'rax',
+    user: 'ring 3', kern: 'ring 0', nr: { read: 0, ioctl: 16 }, entryDir: 'arch/x86/entry/',
+    sys: { read: '__x64_sys_read', ioctl: '__x64_sys_ioctl' },
+    buf: '0x00007ffd5c3e2a40', vbuf: '0x00007ffd5c3e2b00', kaddr: '0xffff888004a3c000',
+  },
+};
+
+const SCENES = [
+  { key: 'hit', label: '讀檔：資料已在記憶體' },
+  { key: 'miss', label: '讀檔：要從磁碟讀' },
+  { key: 'dqbuf', label: '相機：等下一張影像' },
+  { key: 'bad', label: '傳 kernel 位址當 buf' },
+];
+
+const TASK = { run: 'R　執行中', D: 'D　睡眠，等磁碟', S: 'S　睡眠，等相機', ready: 'R　可執行，等 CPU' };
+const CPU = { user: '你的程式（user）', kernel: '你的程式（kernel）', other: '別的程式', irq: '中斷處理' };
+
+const state = { scene: 'hit', arch: 'arm64', trace: [], k: 0 };
+
+function program(scene, A) {
+  if (scene === 'dqbuf') return [
+    'int fd = open("/dev/video0", O_RDWR);         /* fd = 3 */',
+    '/* 之前已經 REQBUFS、mmap、QBUF、STREAMON */',
+    'struct v4l2_buffer vbuf = { .type   = V4L2_BUF_TYPE_VIDEO_CAPTURE,',
+    '                            .memory = V4L2_MEMORY_MMAP };',
+    '<b>ioctl(fd, VIDIOC_DQBUF, &amp;vbuf);</b>',
+  ];
+  if (scene === 'bad') return [
+    `char *p = (char *)${A.kaddr};      /* kernel 的位址 */`,
+    'int fd = open("notes.txt", O_RDONLY);         /* fd = 3 */',
+    '<b>ssize_t n = read(fd, p, 4096);</b>',
+  ];
+  return [
+    'char buf[4096];',
+    'int fd = open("notes.txt", O_RDONLY);         /* fd = 3，檔案比 4096 bytes 大 */',
+    '<b>ssize_t n = read(fd, buf, sizeof buf);</b>',
+  ];
+}
+
+function layers(scene, A) {
+  const io = scene === 'dqbuf';
+  return [
+    { id: 'app', name: '你的程式', dir: 'user space' },
+    { id: 'libc', name: 'libc', dir: 'glibc、musl 等' },
+    { id: 'gate' },
+    { id: 'entry', name: '入口與 syscall 表', dir: A.entryDir },
+    { id: 'vfs', name: 'VFS', dir: io ? 'fs/ioctl.c' : 'fs/read_write.c' },
+    { id: 'fs', name: io ? 'V4L2 與 videobuf2' : 'ext4 與 page cache', dir: io ? 'drivers/media/' : 'fs/ext4/、mm/filemap.c' },
+    { id: 'drv', name: io ? '相機 driver' : 'block 層與儲存 driver', dir: io ? 'drivers/media/platform/' : 'block/、drivers/nvme/ 等' },
+    { id: 'hw', name: io ? 'sensor 與 DMA' : '磁碟', dir: '硬體' },
+  ];
+}
+
+// ---------------- the trace ----------------
+function build(scene, A) {
+  const io = scene === 'dqbuf', bad = scene === 'bad', arm = A.key === 'arm64';
+  const name = io ? 'ioctl' : 'read';
+  const nr = A.nr[name];
+  const bufName = bad ? 'p' : 'buf';
+  const call = io ? 'ioctl(3, VIDIOC_DQBUF, &vbuf)' : `read(3, ${bufName}, 4096)`;
+  const argv = io ? ['3', '0xc0585611', A.vbuf] : ['3', bad ? A.kaddr : A.buf, '4096'];
+  const st = { reg: {}, priv: A.user, task: 'run', mem: io ? '只填了 type 和 memory' : '還沒寫入', got: '—' };
+  st.reg[A.nrReg] = '—';
+  A.args.forEach((r, i) => { st.reg[r] = argv[i]; });
+  const steps = [], seen = {};
+  const at = (rule, layer, fn, cpu, say) => {
+    seen[layer] = fn;
+    steps.push({ rule, layer, fn, cpu, say, st: JSON.parse(JSON.stringify(st)), seen: { ...seen } });
+  };
+  const same = '<span class="note">從這一刻起跑的是 kernel 的程式碼，但身分還是你的程式：kernel 裡的 <code>current</code> 指向你的 task。</span>';
+
+  at(0, 'app', call, 'user',
+    `程式呼叫 <code>${esc(call)}</code>。到這裡還只是普通的函式呼叫：照 ${A.name} 的呼叫慣例，三個參數放進 <code>${A.args.join('</code>、<code>')}</code>，跳進 libc 的 <code>${name}</code>。`);
+
+  st.reg[A.nrReg] = String(nr);
+  at(1, 'libc', `${name}() → ${A.insn}`, 'user', arm
+    ? `libc 的 <code>${name}</code> 幾乎什麼都不做：把 ${name} 的 syscall 號碼 ${nr} 放進 <code>x8</code>，執行 <code>svc #0</code>。三個參數本來就在 <code>x0</code>～<code>x2</code>，正好是 syscall 要的位置，不用搬。`
+    : `libc 的 <code>${name}</code> 把 ${name} 的 syscall 號碼 ${nr} 放進 <code>rax</code>，執行 <code>syscall</code>。前三個參數的暫存器和一般函式呼叫相同，不用搬。`);
+
+  st.priv = A.kern;
+  at(2, 'entry', arm ? 'el0t_64_sync' : 'entry_SYSCALL_64', 'kernel', (arm
+    ? '<code>svc #0</code> 是一條故意製造例外的指令。CPU 把下一條指令的位址存進 <code>ELR_EL1</code>、把目前的狀態存進 <code>SPSR_EL1</code>，切到 EL1，跳到 <code>VBAR_EL1 + 0x400</code>，也就是 kernel 例外向量表裡「從 EL0 來的同步例外」那一格。stack 也換成這個 task 自己的 kernel stack。'
+    : '<code>syscall</code> 指令把返回位址存進 <code>rcx</code>、把 <code>rflags</code> 存進 <code>r11</code>，切到 ring 0，跳到 <code>MSR_LSTAR</code> 指向的 <code>entry_SYSCALL_64</code>。入口先用 <code>swapgs</code> 拿到這顆 CPU 的資料，再換成這個 task 自己的 kernel stack。') + same);
+
+  at(3, 'entry', arm ? 'el0t_64_sync_handler → el0_svc' : 'do_syscall_64', 'kernel', arm
+    ? '入口把 user 的暫存器（<code>x0</code>～<code>x30</code>、<code>sp</code>、<code>pc</code>、狀態）全部存進 kernel stack 上的 <code>struct pt_regs</code>。之後 kernel 怎麼用暫存器都沒關係，回去時照這份還原。<code>el0t_64_sync_handler</code> 讀 <code>ESR_EL1</code>，看出例外的原因是 SVC64，交給 <code>el0_svc</code>。'
+    : '入口把 user 的暫存器一個一個推進 kernel stack，排成 <code>struct pt_regs</code>，再呼叫 <code>do_syscall_64(regs, nr)</code>。之後 kernel 怎麼用暫存器都沒關係，回去時照這份還原。');
+
+  const impl = io ? 'sys_ioctl' : 'ksys_read';
+  at(4, 'entry', `${arm ? 'invoke_syscall' : 'x64_sys_call'} → ${A.sys[name]}`, 'kernel', arm
+    ? `<code>invoke_syscall</code> 拿 <code>x8</code> 的 ${nr} 當索引查 <code>sys_call_table</code>，找到 <code>${A.sys[name]}</code>。這層包裝從 pt_regs 取出三個參數，呼叫真正的實作。`
+    : `<code>x64_sys_call</code> 依 <code>rax</code> 的 ${nr} 選出 <code>${A.sys[name]}</code>。這層包裝從 pt_regs 取出三個參數，呼叫真正的實作。<span class="note">x86 從 v6.9 起改用一個大 switch 代替函式指標表，避免間接跳躍被推測執行的攻擊利用，效果和查表一樣。</span>`);
+
+  if (io) {
+    at(5, 'vfs', 'sys_ioctl → do_vfs_ioctl → vfs_ioctl', 'kernel',
+      '用 fd 3 找到 <code>struct file</code>。<code>do_vfs_ioctl</code> 先看是不是 kernel 自己處理的通用指令（例如 <code>FIONBIO</code>），不是，就由 <code>vfs_ioctl</code> 呼叫 <code>file-&gt;f_op-&gt;unlocked_ioctl</code>。第三個參數 VFS 不檢查，因為只有 driver 知道它代表什麼。');
+    at(6, 'fs', 'v4l2_ioctl → video_usercopy', 'kernel',
+      '<code>/dev/video0</code> 的 <code>unlocked_ioctl</code> 是 V4L2 的 <code>v4l2_ioctl</code>。<code>video_usercopy</code> 拆開指令碼 <code>0xc0585611</code>：方向是讀寫、大小 88 bytes，所以先用 <code>copy_from_user</code> 把 <code>vbuf</code> 的 88 bytes 搬進 kernel，再由 <code>__video_do_ioctl</code> 找到 driver 登記的 <code>vidioc_dqbuf</code>。');
+    at(6, 'fs', 'vb2_ioctl_dqbuf → vb2_core_dqbuf', 'kernel',
+      '大多數相機 driver 直接掛 videobuf2 提供的 <code>vb2_ioctl_dqbuf</code>，排隊的邏輯不用自己寫。vb2 去看「已完成」串列 <code>done_list</code>：是空的，相機還沒拍完下一張。');
+    st.task = 'S';
+    at(7, 'fs', '__vb2_wait_for_done_vb → wait_event_interruptible', 'kernel',
+      '程式沒有用非阻塞模式打開，所以要等。vb2 先放開 queue 的鎖（<code>mutex_unlock(q-&gt;lock)</code>），讓別人在它等待時還能 QBUF 或 STREAMOFF，再在 <code>done_wq</code> 上 <code>wait_event_interruptible</code>：狀態設成 <code>TASK_INTERRUPTIBLE</code>（<code>ps</code> 顯示 S），呼叫 <code>schedule()</code>。<span class="note">和讀磁碟不同，這種睡眠可以被任何訊號打斷，例如按 Ctrl-C。</span>');
+    at(7, 'hw', '（sensor 正在送影像）', 'other',
+      'CPU 去跑別的程式。同一時間，sensor 一列一列送出影像，相機介面的 DMA 把像素直接寫進程式先前 QBUF 給 driver 的某一塊 buffer。這塊 buffer 程式早就用 <code>mmap</code> 對應到自己的位址空間了。');
+    at(8, 'drv', 'DMA 完成 → driver 的完成處理', 'irq',
+      '一整張寫完，DMA 發出中斷。driver 的完成處理填好時間戳記和序號，呼叫 <code>vb2_buffer_done(vb, VB2_BUF_STATE_DONE)</code>。<span class="note">依 driver 不同，這段可能直接在中斷處理程式裡跑，也可能延到稍後的 softirq。</span>');
+    st.task = 'ready';
+    at(8, 'fs', 'vb2_buffer_done → wake_up', 'irq',
+      '<code>vb2_buffer_done</code> 把 buffer 放進 <code>done_list</code>，呼叫 <code>wake_up(&amp;q-&gt;done_wq)</code>。等在上面的 task 變成可執行，但要等 scheduler 輪到它。中斷處理做完就結束，CPU 回到剛才的別的程式。');
+    st.task = 'run';
+    at(8, 'fs', 'wait_event_interruptible 返回', 'kernel',
+      '輪到你的程式。<code>wait_event_interruptible</code> 醒來後再檢查一次條件，<code>done_list</code> 不是空的，才真的離開。vb2 拿回 queue 的鎖，把 buffer 從 <code>done_list</code> 取出，填進 kernel 裡那份 <code>struct v4l2_buffer</code>：buffer 編號、資料長度、時間戳記、序號。');
+    st.mem = 'index 2、bytesused、timestamp、sequence';
+    at(9, 'fs', 'video_usercopy → copy_to_user', 'kernel',
+      '<code>video_usercopy</code> 把 88 bytes 的 <code>struct v4l2_buffer</code> 複製回 <code>vbuf</code>。被複製的只有這張 88 bytes 的「單子」：影像本身早就在 DMA 寫好的那塊共用記憶體裡，一個像素都沒有複製。');
+    return finish(0);
+  }
+
+  if (bad) {
+    at(5, 'vfs', 'ksys_read → vfs_read → access_ok', 'kernel',
+      `<code>ksys_read</code> 用 fd 3 找到 <code>struct file</code>。<code>vfs_read</code> 檢查參數：檔案是用可讀的模式打開的，這關過了；但 <code>p</code> 是 <code>${A.kaddr}</code>，落在 kernel 的位址範圍，<code>access_ok</code> 不通過，直接回傳 <code>-EFAULT</code>，也就是 −14。<span class="warn">kernel 不相信 user 給的任何指標。少了這一關，程式就能叫 kernel 把檔案內容寫進 kernel 自己的記憶體。</span>`);
+    return finish(-14);
+  }
+
+  at(5, 'vfs', 'ksys_read → vfs_read', 'kernel',
+    '<code>ksys_read</code> 用 fd 3 在這個 process 的檔案表裡找到 <code>struct file</code>。<code>vfs_read</code> 檢查：檔案是用可讀的模式打開的嗎？<code>buf</code> 到 <code>buf + 4096</code> 全都在 user 的位址範圍裡嗎（<code>access_ok</code>）？兩關都過。');
+  at(6, 'fs', 'ext4_file_read_iter → filemap_read', 'kernel',
+    '<code>file-&gt;f_op</code> 是打開檔案時就決定好的函式表。notes.txt 放在 ext4 上，所以 <code>read_iter</code> 指向 <code>ext4_file_read_iter</code>，一般情況再交給 <code>generic_file_read_iter</code> 和 <code>filemap_read</code>。如果 fd 3 是 pipe、socket 或 <code>/dev/</code> 底下的裝置，從這一步開始就走到完全不同的函式。');
+
+  if (scene === 'miss') {
+    at(6, 'fs', 'filemap_get_pages → page_cache_sync_ra', 'kernel',
+      '<code>filemap_read</code> 到 <span class="term" data-def="kernel 用來快取檔案內容的記憶體。讀過的檔案會留在這裡，下次讀同一段就不用再碰磁碟。">page cache</span> 找第 0～4095 byte，沒有。<code>filemap_get_pages</code> 發起預讀：在 page cache 配好 folio、鎖住、標成「還不是最新」，再請 ext4 查出資料在磁碟上的位置，包成 bio。預讀通常一次讀好幾頁，因為程式接下來很可能繼續往後讀。');
+    at(6, 'drv', 'submit_bio → 儲存 driver', 'kernel',
+      'bio 交給 block 層排序、合併，最後由儲存裝置的 driver 寫進硬體的指令佇列。磁碟開始用 DMA 把資料直接搬進那些 folio。送出指令就返回，不等它做完。');
+    st.task = 'D';
+    at(7, 'fs', 'filemap_update_page → folio_put_wait_locked', 'kernel',
+      '回到 filemap，folio 還鎖著，表示資料還在路上。task 把自己掛上這個 folio 的 wait queue，狀態設成 <code>TASK_KILLABLE</code>（<code>ps</code> 顯示 D），呼叫 <code>schedule()</code>。原始碼在這一行的註解大意就是：讀檔通常在這裡等預讀完成。');
+    at(7, 'hw', '（磁碟正在搬資料）', 'other',
+      'scheduler 把 CPU 交給別的程式。你的程式沒有在跑，也不佔 CPU：它只是一個停在 <code>schedule()</code> 裡的 task，整串呼叫紀錄還留在它的 kernel stack 上。這段時間從幾十微秒（NVMe）到幾毫秒（傳統硬碟）都有可能。');
+    at(8, 'drv', '中斷 → 儲存 driver 的完成處理', 'irq',
+      '磁碟搬完，發出中斷。CPU 暫停正在跑的別的程式，跳到中斷向量，交給儲存 driver 的中斷處理程式。它找出完成的請求，呼叫 bio 的完成函式。');
+    st.task = 'ready';
+    at(8, 'fs', 'mpage_end_io → folio_end_read', 'irq',
+      'ext4 的完成函式呼叫 <code>folio_end_read</code>：把 folio 標成最新、解鎖，並喚醒在它的 wait queue 上等的 task。你的程式從睡眠變成可執行，但要等 scheduler 輪到它。中斷處理程式自己不能睡，做完就結束，CPU 回到剛才的別的程式。');
+    st.task = 'run';
+    at(8, 'fs', 'schedule() 返回', 'kernel',
+      '輪到你的程式。它從當初呼叫 <code>schedule()</code> 的地方醒來，對它來說，就像那次函式呼叫花了比較久才返回。<code>filemap_read</code> 再查一次，這次 folio 是最新的。');
+  } else {
+    at(6, 'fs', 'filemap_get_pages', 'kernel',
+      '<code>filemap_read</code> 到 <span class="term" data-def="kernel 用來快取檔案內容的記憶體。讀過的檔案會留在這裡，下次讀同一段就不用再碰磁碟。">page cache</span> 找第 0～4095 byte 所在的 folio。這個檔案最近讀過，folio 在記憶體裡而且是最新的，完全不用碰磁碟。');
+  }
+  st.mem = '4096 bytes 的檔案內容';
+  at(9, 'fs', 'copy_folio_to_iter → copy_to_user', 'kernel',
+    '把 4096 bytes 從 page cache 複製到 <code>buf</code>。這裡不能用一般的 <code>memcpy</code>：<code>buf</code> 可能還沒有對應的實體記憶體，甚至是亂填的位址。<code>copy_to_user</code> 這類函式碰到壞位址會觸發 page fault，由 kernel 的例外表接住，改成回傳錯誤，不會讓 kernel 當掉。');
+  return finish(4096);
+
+  function finish(ret) {
+    st.reg[A.retReg] = String(ret);
+    st.priv = A.user;
+    at(10, 'entry', arm ? 'syscall_set_return_value → ret_to_user → eret' : 'regs->ax = 回傳值 → sysretq', 'kernel', arm
+      ? `回傳值 ${ret} 一路傳回 <code>invoke_syscall</code>，寫進 pt_regs 裡 <code>x0</code> 的位置，蓋掉原本的第一個參數。<code>ret_to_user</code> 照 pt_regs 還原所有暫存器，執行 <code>eret</code>：CPU 從 <code>SPSR_EL1</code> 恢復狀態、回到 EL0，從 <code>ELR_EL1</code> 記的位址繼續，也就是 <code>svc</code> 的下一條指令。`
+      : `回傳值 ${ret} 寫進 pt_regs 裡 <code>rax</code> 的位置，蓋掉原本的 syscall 號碼。出口照 pt_regs 還原暫存器，執行 <code>sysretq</code>：從 <code>rcx</code> 拿回返回位址、從 <code>r11</code> 拿回 <code>rflags</code>，回到 ring 3。`);
+    st.got = ret < 0 ? '-1，errno = 14（EFAULT）' : String(ret);
+    at(11, 'libc', ret < 0 ? 'errno = 14，回傳 -1' : `回傳 ${ret}`, 'user', ret < 0
+      ? `libc 看到 <code>${A.retReg}</code> 是 −14。規則是：落在 −4095～−1 之間的值代表錯誤，於是把 <code>errno</code> 設成 14（EFAULT），回傳 −1。<span class="warn">程式要自己檢查回傳值，kernel 只負責拒絕。</span>`
+      : io
+        ? `libc 看到 <code>${A.retReg}</code> 是 0，表示成功。程式從 <code>vbuf.index</code> 知道第 2 塊 buffer 好了，直接去讀 mmap 的那塊記憶體，讀完再 QBUF 還給 driver。`
+        : `libc 看到 <code>${A.retReg}</code> 是 4096，不是負數，直接回傳。程式拿到 n = 4096，也就是實際讀到的 byte 數。`);
+    return steps;
+  }
+}
+
+// ---------------- rendering ----------------
+function renderStep() {
+  const s = state.trace[state.k];
+  if (!s) return;
+  const A = ARCH[state.arch];
+  const used = new Set(state.trace.map(t => t.rule));
+  $('pseudo').innerHTML = RULES.map((r, i) =>
+    `<span class="pl${i === s.rule ? ' on' : ''}${used.has(i) ? '' : ' cm'}">${String(i + 1).padEnd(3)} ${esc(r)}</span>`).join('');
+
+  const reached = new Set(state.trace.map(t => t.layer));
+  const cross = s.rule === 2 || s.rule === 10;
+  $('layers').innerHTML = layers(state.scene, A).map(l => {
+    if (l.id === 'gate') return `<li class="gate${cross ? ' cross' : ''}"><span>↑ user space（${A.user}）</span><span>kernel space（${A.kern}）↓</span></li>`;
+    const cls = [l.id === s.layer ? 'cur' : (l.id in s.seen ? 'seen' : ''), reached.has(l.id) ? '' : 'off'].join(' ').trim();
+    const fn = s.seen[l.id] || '';
+    return `<li class="layer ${cls}"><span class="nm">${esc(l.name)}</span><span class="dir">${esc(l.dir)}</span><span class="fn">${esc(fn)}</span></li>`;
+  }).join('');
+
+  const chips = [];
+  state.trace.slice(0, state.k + 1).forEach(t => { if (chips[chips.length - 1] !== t.cpu) chips.push(t.cpu); });
+  $('cpu').innerHTML = chips.map((c, i) => `<span${i === chips.length - 1 ? ' class="cur"' : ''}>${CPU[c]}</span>`).join('');
+
+  const prev = state.trace[state.k - 1];
+  const io = state.scene === 'dqbuf';
+  const rows = [
+    ...[A.nrReg, ...A.args].map((r, i) => ({
+      k: `<code>${r}</code> ${r === A.nrReg ? (A.retReg === r ? '號碼／回傳值' : '號碼') : `參數 ${i}${r === A.retReg ? '／回傳值' : ''}`}`,
+      v: s.st.reg[r], pv: prev && prev.st.reg[r],
+    })),
+    { k: '特權等級', v: s.st.priv, pv: prev && prev.st.priv },
+    { k: 'task 狀態', v: TASK[s.st.task], pv: prev && TASK[prev.st.task] },
+    { k: io ? 'vbuf 內容' : (state.scene === 'bad' ? 'p 指向的地方' : 'buf 內容'), v: state.scene === 'bad' ? '不會被寫入' : s.st.mem, pv: prev && (state.scene === 'bad' ? '不會被寫入' : prev.st.mem) },
+    { k: '程式拿到', v: s.st.got, pv: prev && prev.st.got },
+  ];
+  $('regs').innerHTML = rows.map(r => `<dt>${r.k}</dt><dd${prev && r.v !== r.pv ? ' class="chg"' : ''}>${esc(r.v)}</dd>`).join('');
+
+  $('say').innerHTML = s.say;
+  site.terms($('say'));
+}
+
+const stepper = site.stepper(document.querySelector('[data-stepper]'), { onChange: k => { state.k = k; renderStep(); } });
+
+function rebuild() {
+  const A = ARCH[state.arch];
+  document.querySelectorAll('#presets button').forEach(b => b.classList.toggle('chosen', b.dataset.k === state.scene));
+  document.querySelectorAll('#archs button').forEach(b => b.classList.toggle('chosen', b.dataset.k === state.arch));
+  $('prog').innerHTML = program(state.scene, A).join('\n');
+  state.trace = build(state.scene, A);
+  stepper.setTotal(state.trace.length - 1);
+  stepper.set(0);
+}
+
+function addButtons(box, items, key) {
+  items.forEach(it => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = it.label; b.dataset.k = it.key;
+    b.addEventListener('click', () => { state[key] = it.key; rebuild(); });
+    $(box).appendChild(b);
+  });
+}
+addButtons('presets', SCENES, 'scene');
+addButtons('archs', [{ key: 'arm64', label: 'arm64' }, { key: 'x86', label: 'x86-64' }], 'arch');
+rebuild();
+</script>
+</body>
+</html>
