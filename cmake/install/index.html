@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>install 與 projConfig.cmake</title>
+<meta name="description" content="替 CMake 專案加上安裝規則：程式、函式庫、header 各裝到哪裡、projConfig.cmake 和 projTargets.cmake 從哪來，讓別人一行 find_package(proj) 就能用。點開安裝結果裡每個 CMake 產生的檔案，看實際內容。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
+<style>
+.work.install-work { grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.6fr); }
+/* IBM Plex Mono 沒有框線字元，預設會掉到 CJK 等寬字型而變成全形寬，目錄樹就對不齊；改讓框線字元掉到半形的等寬字型。 */
+.tree-font, .tree button, .file .code { font-family: "IBM Plex Mono", "DejaVu Sans Mono", Menlo, Consolas, "Noto Sans Mono CJK TC", monospace; }
+
+/* 左欄：可以點的目錄樹，三個根目錄 */
+.tree { margin: 0; padding: 0.5rem 0.4rem; background: var(--bg); overflow-x: auto; flex: 1; }
+.tree button { display: block; width: 100%; text-align: left; border: 0; border-radius: 3px; padding: 0 0.35rem; font-size: 0.8rem; line-height: 1.7; white-space: pre; color: var(--ink); }
+.tree button:hover:not(.on) .nm { text-decoration: underline; text-underline-offset: 0.2em; }
+.tree button .g { color: var(--muted); }
+.tree button.dir .nm { font-weight: 600; }
+.tree button.root { margin-top: 0.6rem; }
+.tree button.root:first-child { margin-top: 0; }
+.tree button .tag { color: var(--muted); font-size: 0.72rem; font-family: var(--font-body); }
+.tree button.on { background: var(--mark); }
+
+/* 右欄：檔案內容 */
+.file .code { flex: 1; border-radius: 0 0 4px 4px; font-size: 0.76rem; }
+.file .code b { font-weight: 600; }
+.file .code .c { color: var(--muted); }
+.file .dir-note { padding: 0.75rem; font-size: 0.9rem; flex: 1; background: var(--bg); border-radius: 0 0 4px 4px; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← CMake 實務</a>
+    <h1>install 與 projConfig.cmake</h1>
+    <p class="lead"><a href="../layout/">第一篇</a>的範例只能在自己的建置目錄裡用。這一篇替它加上安裝規則：<code>cmake --install</code> 把程式、header、函式庫檔和 CMake 套件檔裝到一個目錄。使用者可以直接執行裝好的 <code>proj-cli</code>；要寫程式 link 函式庫的人，設好路徑之後一行 <code>find_package(proj)</code> 就能拿到 <code>proj::proj</code>。</p>
+  </header>
+
+  <section class="prose">
+    <h2>裝好之後長什麼樣子</h2>
+    <p>以安裝到 <code>~/proj-install</code> 為例，裝完是這七個檔案：</p>
+    <pre class="code tree-font">proj-install/
+├── bin/
+│   └── proj-cli                       <span class="c"># 命令列程式</span>
+├── include/
+│   └── proj/
+│       └── widget.hpp                 <span class="c"># 公開 header</span>
+└── lib/
+    ├── libproj.a                      <span class="c"># 函式庫檔</span>
+    └── cmake/
+        └── proj/
+            ├── projConfig.cmake           <span class="c"># find_package 的入口</span>
+            ├── projConfigVersion.cmake    <span class="c"># 版本檢查</span>
+            ├── projTargets.cmake          <span class="c"># 定義 proj::proj</span>
+            └── projTargets-release.cmake  <span class="c"># Release 版函式庫檔的位置</span></pre>
+    <p><code>bin/proj-cli</code> 是給使用者直接執行的程式；<code>widget.hpp</code> 和 <code>libproj.a</code> 是函式庫本身；<code>lib/cmake/proj/</code> 底下四個是給 CMake 讀的套件檔<span class="sn"><code>bin</code>、<code>lib</code> 這些目錄名稱由 GNUInstallDirs 依系統決定，例如 Debian 系統裝到 <code>/usr</code> 時會變成 <code>lib/x86_64-linux-gnu</code>。裝到自己指定的目錄時就是 <code>lib</code>。</span>。使用者寫 <code>find_package(proj)</code> 時，CMake 會在 <code>CMAKE_PREFIX_PATH</code> 列出的每個目錄底下，找 <code>lib/cmake/proj/projConfig.cmake</code> 這類標準位置，找到就執行它。<code>projConfig.cmake</code> 再載入 <code>projTargets.cmake</code>，後者建立一個叫 <code>proj::proj</code> 的 <span class="term" data-def="代表一個已經建好、放在別處的函式庫的 target。CMake 不負責建它，只記錄它的檔案位置和使用要求。">imported target</span>，上面記著 include 路徑、函式庫檔的位置，以及「至少 C++17」的要求。使用者 link 它，這些設定就跟著過去。這就是第一篇用 <code>ALIAS</code> 預留的同一個名字。</p>
+  </section>
+
+  <section class="prose">
+    <h2>加上 install 規則</h2>
+    <p>在頂層 <code>CMakeLists.txt</code> 定義完函式庫之後，加上這六個指令：</p>
+    <pre class="code">1  include(GNUInstallDirs)                         <span class="c"># 決定 lib、include 這些目錄的名字</span>
+2  install(TARGETS proj EXPORT projTargets          <span class="c"># 裝函式庫檔和公開 header，</span>
+           FILE_SET HEADERS)                        <span class="c"># 並把 proj 記進 export set</span>
+3  install(EXPORT projTargets NAMESPACE proj:: ...) <span class="c"># 產生並安裝 projTargets.cmake</span>
+4  configure_package_config_file(...)              <span class="c"># 從樣板產生 projConfig.cmake</span>
+5  write_basic_package_version_file(...)           <span class="c"># 產生 projConfigVersion.cmake</span>
+6  install(FILES ...)                              <span class="c"># 把 4、5 產生的兩個檔裝進 lib/cmake/proj</span>
+7  install(TARGETS proj-cli)                       <span class="c"># 裝程式到 bin/，不進 export set</span></pre>
+    <p>第 1 到 3 步處理函式庫本身，第 4 到 6 步產生讓 <code>find_package</code> 找得到的設定檔，第 7 步安裝程式。第 4 步需要一個自己寫的樣板 <code>cmake/projConfig.cmake.in</code>，第一篇預留的 <code>cmake/</code> 目錄就是放它的地方。</p>
+    <p>第 1 步的 GNUInstallDirs 負責算出 <code>CMAKE_INSTALL_BINDIR</code>、<code>CMAKE_INSTALL_LIBDIR</code>、<code>CMAKE_INSTALL_INCLUDEDIR</code> 這些目錄名稱。第 2、7 步的 <code>install(TARGETS)</code> 沒寫 <code>DESTINATION</code>，預設位置就是讀這些變數。它不是固定寫 <code>lib</code>，而是依系統和安裝位置決定，實際試過：</p>
+    <div class="table-wrap">
+      <table class="cmp">
+        <thead><tr><th>安裝位置（prefix）</th><th><code>CMAKE_INSTALL_LIBDIR</code></th></tr></thead>
+        <tbody>
+          <tr><td><code>/usr/local</code>、自己指定的目錄</td><td><code>lib</code></td></tr>
+          <tr><td><code>/usr</code>（Debian 系統）</td><td><code>lib/x86_64-linux-gnu</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>不載入 GNUInstallDirs 的話，這些變數是空的。<code>install(TARGETS)</code> 會退回寫死的 <code>lib</code>，裝到 <code>/usr</code> 時就不符合 Debian 的慣例；第 3 步自己寫的 <code>${CMAKE_INSTALL_LIBDIR}/cmake/proj</code> 更糟，會變成根目錄底下的 <code>/cmake/proj</code>。打包的人也常用 <code>-DCMAKE_INSTALL_LIBDIR=...</code> 調整安裝位置，這些變數就是留給他們的調整點。</p>
+    <p>這整段包在 <code>if(PROJ_INSTALL)</code> 裡。開關的預設值和測試一樣跟著 <code>PROJECT_IS_TOP_LEVEL</code>，所以 <code>proj</code> 被別人用 <code>FetchContent</code> 拉進去時，不會把 <code>proj</code> 一起裝進對方的安裝目錄；對方真的需要時，再加 <code>-DPROJ_INSTALL=ON</code> 打開。</p>
+    <p>下面左邊有三棵樹：<code>proj/</code> 是這一篇改動的檔案，<code>proj-install/</code> 是實際執行 <code>cmake --install</code> 產生的結果，<code>consumer/</code> 是一個用 <code>find_package</code> 的外部專案。CMake 產生的檔案也都點得開，內容是實際產生的。</p>
+  </section>
+
+  <section class="bench" aria-label="安裝前後的檔案">
+    <div class="row work install-work">
+      <div class="panel">
+        <div class="panel-head">檔案<span class="sub">點檔案看內容</span></div>
+        <div class="tree" id="tree" role="list"></div>
+      </div>
+      <div class="panel file">
+        <div class="panel-head"><span id="file-name"></span><span class="sub" id="file-sub"></span></div>
+        <div id="file-body"></div>
+      </div>
+    </div>
+    <div class="row"><p class="say" id="say"></p></div>
+  </section>
+
+  <section class="prose">
+    <h2>安裝和使用的指令</h2>
+    <pre class="code"><span class="c"># 在 proj/ 底下：建置、安裝</span>
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --install build --prefix ~/proj-install
+
+<span class="c"># 在 consumer/ 底下：告訴 CMake 去哪裡找</span>
+cmake -B build -DCMAKE_PREFIX_PATH=$HOME/proj-install
+cmake --build build</pre>
+    <p><code>--prefix</code> 決定裝到哪裡。不給的話用 <code>CMAKE_INSTALL_PREFIX</code>，Linux 上預設是 <code>/usr/local</code>，要 sudo 才寫得進去。裝到 <code>/usr/local</code> 這類系統預設路徑時，使用者不設 <code>CMAKE_PREFIX_PATH</code> 也找得到；裝到自己的目錄，就要像上面這樣告訴 CMake。</p>
+    <p><code>CMAKE_BUILD_TYPE=Release</code> 在 Makefile、Ninja 這類一次只建一種設定的 generator 上，決定編譯成哪一種。<code>projTargets-release.cmake</code> 檔名裡的 release 就是從這裡來的。沒設的話，檔名會變成 <code>projTargets-noconfig.cmake</code>，一樣能用，但編譯時沒有開最佳化。</p>
+    <p><code>CMAKE_PREFIX_PATH</code> 用 <code>$HOME</code> 而不是 <code>~</code>：shell 只在一個參數的開頭展開 <code>~</code>，<code>-DCMAKE_PREFIX_PATH=~/proj-install</code> 裡的 <code>~</code> 會原封不動傳給 CMake，結果找不到。<code>--prefix ~/proj-install</code> 的 <code>~</code> 在獨立參數的開頭，所以沒問題。</p>
+  </section>
+
+  <section class="prose">
+    <h2>解除安裝</h2>
+    <p>CMake 沒有內建的解除安裝，只會在建置目錄留下一份 <code>install_manifest.txt</code>，列出這次裝了哪些檔案。依推薦程度排，有三種做法：</p>
+    <ul>
+      <li><strong>裝到專屬目錄。</strong>像上面裝到 <code>~/proj-install</code>，或是 <code>/opt/proj</code>。解除安裝就是刪掉整個目錄，不靠任何清單，也不會誤刪別人的檔案。能這樣做就這樣做。</li>
+      <li><strong>裝到共用位置時，用 uninstall target。</strong>裝到 <code>/usr/local</code> 這種和其他套件共用的位置，就不能整個刪。範例照 CMake FAQ 的做法加了一個 uninstall target：<code>cmake/uninstall.cmake.in</code> 讀 <code>install_manifest.txt</code>，逐一刪掉上面列的檔案。用法是 <code>cmake --build build --target uninstall</code>；安裝時用了 sudo，這裡也要。</li>
+      <li><strong>要可靠地安裝和移除，就打包。</strong>打包成 <code>.deb</code> 之後，用 apt 安裝、用 <code>apt remove</code> 移除，裝了哪些檔案由套件管理器記錄。<a href="../cpack/">系列下一篇</a>講怎麼用 CPack 打包。</li>
+    </ul>
+    <p>uninstall target 只是把清單自動化，所以清單的限制它都有。清單在建置目錄裡，建置目錄刪掉就沒辦法解除安裝；同一個建置目錄裝了兩次、裝到不同位置，清單只記得最後一次。實際試過，七個檔案都會刪掉，但 <code>include/proj/</code>、<code>lib/cmake/proj/</code> 這些空目錄會留下來。裝在共用位置時，這些目錄可能也有別的套件在用，留著反而安全。</p>
+  </section>
+
+  <section class="prose">
+    <h2>幾個要知道的細節</h2>
+    <p><strong>依賴要寫進 <code>projConfig.cmake.in</code>。</strong>這是 Config 檔不直接用 <code>projTargets.cmake</code>、而要另外寫樣板的主要原因。假設 <code>proj</code> 寫了 <code>target_link_libraries(proj PUBLIC fmt::fmt)</code>，匯出的 <code>proj::proj</code> 會記著「要 link <code>fmt::fmt</code>」，但不會去找 fmt。要在樣板裡加 <code>find_dependency(fmt)</code>，使用者 <code>find_package(proj)</code> 時才會順便找到 fmt；忘了加，使用者那邊就會出現找不到 <code>fmt::fmt</code> 的錯誤。靜態函式庫連 <code>PRIVATE</code> 的依賴也要寫，因為使用者最後 link 時一樣需要它。</p>
+    <p><strong>版本相容的規則由第 5 步決定。</strong>版本號來自 <code>project(proj VERSION 0.1.0)</code>。範例用 <code>COMPATIBILITY SameMinorVersion</code>：0.x 的版本之間不保證相容，所以只接受同一個次版號。實際試過，使用者寫 <code>find_package(proj 0.2)</code> 時，CMake 會拒絕已安裝的 0.1.0，並在錯誤訊息裡列出它找到的版本。發布 1.0 之後，改成 <code>SameMajorVersion</code>。</p>
+    <p><strong>安裝目錄可以整個搬走。</strong><code>projConfig.cmake</code> 和 <code>projTargets.cmake</code> 都不寫死絕對路徑，而是從「這個檔案自己在哪裡」往上推出安裝目錄，所以整個 <code>proj-install/</code> 打包、搬到別台機器的任何位置都能用。自己寫樣板時也要守這個規則，路徑一律從 <code>CMAKE_CURRENT_LIST_DIR</code> 或 <code>@PACKAGE_INIT@</code> 提供的變數推出來。</p>
+    <p><strong>程式不放進 export set。</strong>第 7 步的 <code>install(TARGETS proj-cli)</code> 沒有寫 <code>EXPORT</code>，所以 <code>projTargets.cmake</code> 裡只有 <code>proj::proj</code>，沒有這支程式。使用者 <code>find_package(proj)</code> 是為了 link 函式庫，不需要知道它。什麼時候才該匯出程式，以及把程式和函式庫寫在同一個 <code>install(TARGETS)</code> 會怎樣，見下一段「常見的另一種寫法」。另外，<code>proj-cli</code> 是靜態 link <code>libproj.a</code>，函式庫的程式碼已經編進執行檔裡，所以 <code>bin/proj-cli</code> 搬到哪裡都能直接執行。</p>
+    <p><strong>常見的另一種寫法。</strong>教學和很多現有專案裡，常看到程式和函式庫寫在同一個 <code>install(TARGETS)</code>：</p>
+    <pre class="code">install(
+  TARGETS proj proj-cli
+  EXPORT projTargets
+  LIBRARY DESTINATION lib <span class="c"># shared libraries *.so</span>
+  ARCHIVE DESTINATION lib <span class="c"># static libraries *.a</span>
+  RUNTIME DESTINATION bin <span class="c"># executables</span>
+)</pre>
+    <p>它和這一頁的寫法有三點不同：</p>
+    <ul>
+      <li><strong>少了 <code>FILE_SET HEADERS</code>。</strong>套在這一頁的 <code>proj</code> 上，configure 直接失敗：<code>install TARGETS target proj is exported but not all of its interface file sets are installed</code>。target 用 <code>FILE_SET</code> 登記了公開 header 又被匯出，就必須把那組 header 一起裝。<code>ARCHIVE</code>、<code>LIBRARY</code>、<code>RUNTIME</code>、<code>FILE_SET HEADERS</code> 是並列的「要裝哪一類東西」。這種寫法來自 CMake 3.23 以前，那時公開 header 另外用 <code>install(DIRECTORY include/ ...)</code> 安裝，所以不需要這一行。</li>
+      <li><strong>三行 <code>DESTINATION</code> 可以省略。</strong>CMake 3.14 起，不寫時預設就是這些位置。而且寫死的 <code>lib</code> 會蓋過 GNUInstallDirs 依系統決定的名稱，例如 Debian 系統裝到 <code>/usr</code> 時的 <code>lib/x86_64-linux-gnu</code>。真的要寫，就寫 <code>${CMAKE_INSTALL_LIBDIR}</code>、<code>${CMAKE_INSTALL_BINDIR}</code>。</li>
+      <li><strong>程式和函式庫在同一個 <code>EXPORT</code> 裡，程式也被匯出。</strong><code>EXPORT</code> 作用在同一個 <code>install(TARGETS)</code> 列出的所有 target 上，<code>projTargets.cmake</code> 裡會多出 <code>proj::proj-cli</code>。CMake 載入套件時會檢查匯出的每個檔案都在，所以只裝了函式庫、沒裝程式的人，例如函式庫和工具分成兩個 deb 套件時，<code>find_package(proj)</code> 會失敗：<code>The imported target "proj::proj-cli" references the file ".../bin/proj-cli" but this file does not exist</code>。分開寫成兩個 <code>install(TARGETS)</code>，就沒有這個問題。</li>
+    </ul>
+    <p>匯出執行檔不是錯，只是用途不同：外部專案不能 link 一個執行檔，但可以在建置時執行它。在 <code>add_custom_command</code> 或 <code>add_custom_target</code> 的 <code>COMMAND</code> 寫 <code>proj::proj-cli</code>，CMake 會把它換成安裝目錄裡那支程式的完整路徑。protobuf 匯出 <code>protobuf::protoc</code>，讓使用者在建置時從 <code>.proto</code> 產生程式碼，就是這種用法。<code>proj-cli</code> 是給人直接執行的工具，沒有人會在建置時呼叫它，所以不匯出<span class="sn">交叉編譯時要注意：匯出的執行檔是用目標平台的編譯器建的。在 x86 主機上建出的 ARM64 版 <code>protoc</code>，主機自己跑不動，所以這類工具要另外用主機的編譯器建一份。</span>。</p>
+    <p><strong><code>FILE_SET</code> 省掉的事。</strong>公開 header 要處理三件事：建置時的 include 路徑、安裝後的 include 路徑（寫進 <code>projTargets.cmake</code>）、把 header 複製到安裝目錄。用 <code>FILE_SET</code> 時一個登記全包；不用的話要自己分兩段寫。下面只列和 header 有關的部分，兩邊都實際建置、安裝，並用 <code>consumer/</code> 試過：</p>
+    <div class="cols">
+      <div class="col">
+        <p>用 <code>FILE_SET</code>（這一頁的寫法）</p>
+        <pre class="code">target_sources(proj
+  PUBLIC
+    FILE_SET HEADERS
+    BASE_DIRS include
+    FILES include/proj/widget.hpp
+)
+
+install(TARGETS proj
+  EXPORT projTargets
+  FILE_SET HEADERS
+)</pre>
+      </div>
+      <div class="col">
+        <p>不用 <code>FILE_SET</code>（CMake 3.23 以前）</p>
+        <pre class="code">target_include_directories(proj PUBLIC
+  $&lt;BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include&gt;
+  $&lt;INSTALL_INTERFACE:include&gt;
+)
+
+install(TARGETS proj
+  EXPORT projTargets
+)
+install(DIRECTORY include/
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)</pre>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="cmp">
+        <thead><tr><th>要做的事</th><th>用 <code>FILE_SET</code></th><th>不用 <code>FILE_SET</code></th></tr></thead>
+        <tbody>
+          <tr><td class="name">建置時的 include 路徑</td><td><code>BASE_DIRS</code> 自動加上</td><td><code>$&lt;BUILD_INTERFACE:...&gt;</code></td></tr>
+          <tr><td class="name">安裝後的 include 路徑</td><td>匯出時自動換成安裝位置</td><td><code>$&lt;INSTALL_INTERFACE:include&gt;</code></td></tr>
+          <tr><td class="name">複製 header</td><td><code>install(TARGETS)</code> 裡的 <code>FILE_SET HEADERS</code></td><td><code>install(DIRECTORY include/ ...)</code></td></tr>
+          <tr><td class="name">裝哪些 header</td><td>只裝 <code>FILES</code> 列出的</td><td>整個 <code>include/</code> 目錄</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>不用 <code>FILE_SET</code> 時，兩段缺一不可，而且漏掉哪一段，出錯的時間點不一樣。只寫 <code>target_include_directories(proj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)</code>、不用 <code>$&lt;&gt;</code>，<code>proj</code> 自己 configure 就失敗：<code>INTERFACE_INCLUDE_DIRECTORIES property contains path ... which is prefixed in the source directory</code>，因為原始碼目錄的路徑會被匯出去。寫了 <code>$&lt;&gt;</code> 卻漏了 <code>install(DIRECTORY)</code>，<code>proj</code> 裝得起來，要到使用者 <code>find_package(proj)</code> 時才失敗：<code>Imported target "proj::proj" includes non-existent path</code>。後者特別麻煩，因為作者自己的建置完全正常，測不出來。</p>
+    <p><strong>這也是驗證公開 header 的方法。</strong>在 <code>consumer/</code> 裡實際編譯時，include 路徑只有 <code>-isystem ~/proj-install/include</code>，完全碰不到 <code>proj</code> 的原始碼樹。公開 header 如果偷 include 了 <code>src/</code> 裡的東西，第一篇的建置抓不到，這裡會直接編譯失敗。用 <code>-isystem</code> 而不是 <code>-I</code>，是 CMake 對 imported target 的預設：使用者開再多警告，也不會對 <code>proj</code> 的 header 報。</p>
+  </section>
+
+  <section class="prose">
+    <h2>匯出的名字怎麼取</h2>
+    <p>外部看到的名字是 <code>NAMESPACE</code> 加上 target 名稱：<code>install(EXPORT)</code> 的 <code>NAMESPACE proj::</code> 加上 target <code>proj</code>，就是 <code>proj::proj</code>。下面是幾個常見套件實際匯出的名字，取自實際電腦上安裝的 Config 檔：</p>
+    <div class="table-wrap">
+      <table class="cmp">
+        <thead><tr><th>類型</th><th>例子</th></tr></thead>
+        <tbody>
+          <tr><td class="name"><code>名稱::名稱</code></td><td>一個套件一個主要函式庫：<code>fmt::fmt</code>、<code>spdlog::spdlog</code>、<code>nlohmann_json::nlohmann_json</code>、<code>Catch2::Catch2</code>、<code>rclcpp::rclcpp</code></td></tr>
+          <tr><td class="name"><code>套件::元件</code></td><td>一個套件好幾個函式庫：<code>Qt6::Core</code>、<code>Qt6::Widgets</code>、<code>GTest::gtest</code>、<code>GTest::gmock</code>、<code>Boost::headers</code>、<code>TBB::tbb</code></td></tr>
+          <tr><td class="name">前後不同</td><td><code>Eigen3::Eigen</code>：套件叫 <code>Eigen3</code>，target 叫 <code>Eigen</code></td></tr>
+          <tr><td class="name">匯出執行檔</td><td><code>protobuf::protoc</code>，函式庫本身是 <code>protobuf::libprotobuf</code></td></tr>
+          <tr><td class="name">沒有命名空間</td><td>舊式寫法：<code>opencv_core</code>、<code>yaml-cpp</code>、<code>jsoncpp_lib</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><code>::</code> 前面通常就是 <code>find_package</code> 用的套件名，連大小寫都一樣：<code>find_package(GTest)</code> 對應 <code>GTest::</code>，<code>find_package(Qt6)</code> 對應 <code>Qt6::</code>。後面的 target 名稱沒有統一規則，大寫開頭、全小寫都有。target 名稱分大小寫，寫成 <code>gtest::gtest</code> 或 <code>Eigen3::eigen</code> 都會在 configure 時報找不到。不確定一個套件匯出什麼名字時，最準的方法是到它安裝目錄的 <code>lib/cmake/&lt;套件&gt;/</code> 底下，搜尋 <code>add_library(... IMPORTED)</code>。</p>
+    <p>自己的專案建議全小寫，命名空間用專案名，主函式庫同名，也就是 <code>proj::proj</code>，和 fmt、spdlog、rclcpp 一致。使用者不用猜大小寫，<code>find_package(proj)</code> 之後要 link 什麼也一目了然。</p>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>安裝就是把四類檔案放到一個目錄：程式、公開 header、函式庫檔、CMake 套件檔。<code>install(TARGETS)</code> 和 <code>install(EXPORT)</code> 處理前三類並產生 <code>projTargets.cmake</code>；<code>configure_package_config_file</code>、<code>write_basic_package_version_file</code> 加上 <code>install(FILES)</code> 產生並安裝 <code>projConfig.cmake</code> 和版本檔。要寫程式 link 函式庫的人，只需要設 <code>CMAKE_PREFIX_PATH</code>、<code>find_package(proj)</code>、link <code>proj::proj</code>。</p>
+    <p>這一篇站在函式庫作者那一側。使用者那一側，也就是 <code>find_package</code> 找不到時怎麼辦、什麼時候改用 <code>FetchContent</code>，是系列前面「引入第三方函式庫」的內容。</p>
+    <p>範例是靜態函式庫。改成共享函式庫（<code>-DBUILD_SHARED_LIBS=ON</code>）之後，<code>bin/proj-cli</code> 執行時要找得到 <code>lib/libproj.so</code>，這會牽涉到 RPATH 和 soname 版本號；打包成 deb 是<a href="../cpack/">系列下一篇</a>的內容；一個套件分成好幾個 component 也沒有涵蓋。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+
+  <p class="foot">來源：CMake 文件：<code>install()</code>、GNUInstallDirs、CMakePackageConfigHelpers、CMakeFindDependencyMacro、<code>find_package()</code>（Config 模式的搜尋路徑）、<code>add_custom_command()</code>、cmake-packages(7)。</p>
+</main>
+
+<script>
+// 每一項是 [路徑、內容、說明、右上角的小字（選填）]。路徑結尾是 / 的是資料夾，內容是文字說明；
+// 檔案的內容是程式碼（開頭 ! 的行是重點），內容是字串的檔案是二進位檔。
+const ENTRIES = [
+  ['proj/', '只列這一篇改動或新增的檔案，其他檔案和第一篇相同。',
+    '這一篇動了三個檔案：頂層 <code>CMakeLists.txt</code> 加上安裝規則，<code>cmake/</code> 底下新增 Config 檔的樣板和解除安裝用的樣板。'],
+
+  ['proj/CMakeLists.txt', [
+    'cmake_minimum_required(VERSION 3.23)',
+    'project(proj VERSION 0.1.0 LANGUAGES CXX)',
+    '',
+    'include(cmake/Warnings.cmake)',
+    '',
+    'option(PROJ_BUILD_TESTS    "Build proj tests"    ${PROJECT_IS_TOP_LEVEL})',
+    'option(PROJ_BUILD_EXAMPLES "Build proj examples" ${PROJECT_IS_TOP_LEVEL})',
+    '!option(PROJ_INSTALL        "Install proj"        ${PROJECT_IS_TOP_LEVEL})',
+    '',
+    'add_library(proj)',
+    'add_library(proj::proj ALIAS proj)',
+    '',
+    'target_sources(proj',
+    '  PRIVATE',
+    '    src/widget.cpp',
+    '  PUBLIC',
+    '    FILE_SET HEADERS',
+    '    BASE_DIRS include',
+    '    FILES include/proj/widget.hpp',
+    ')',
+    'target_compile_features(proj PUBLIC cxx_std_17)',
+    'proj_set_warnings(proj)',
+    '',
+    'add_executable(proj-cli apps/main.cpp)',
+    'target_link_libraries(proj-cli PRIVATE proj::proj)',
+    'proj_set_warnings(proj-cli)',
+    '',
+    '!if(PROJ_INSTALL)',
+    '!  include(GNUInstallDirs)',
+    '!  include(CMakePackageConfigHelpers)',
+    '',
+    '!  install(TARGETS proj',
+    '!    EXPORT projTargets',
+    '!    FILE_SET HEADERS',
+    '!  )',
+    '!  install(EXPORT projTargets',
+    '!    NAMESPACE proj::',
+    '!    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/proj',
+    '!  )',
+    '',
+    '!  configure_package_config_file(',
+    '!    cmake/projConfig.cmake.in',
+    '!    ${CMAKE_CURRENT_BINARY_DIR}/projConfig.cmake',
+    '!    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/proj',
+    '!  )',
+    '!  write_basic_package_version_file(',
+    '!    ${CMAKE_CURRENT_BINARY_DIR}/projConfigVersion.cmake',
+    '!    COMPATIBILITY SameMinorVersion',
+    '!  )',
+    '!  install(FILES',
+    '!    ${CMAKE_CURRENT_BINARY_DIR}/projConfig.cmake',
+    '!    ${CMAKE_CURRENT_BINARY_DIR}/projConfigVersion.cmake',
+    '!    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/proj',
+    '!  )',
+    '',
+    '!  install(TARGETS proj-cli)',
+    '',
+    '!  if(NOT TARGET uninstall)',
+    '!    configure_file(cmake/uninstall.cmake.in uninstall.cmake @ONLY)',
+    '!    add_custom_target(uninstall',
+    '!      COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_BINARY_DIR}/uninstall.cmake',
+    '!    )',
+    '!  endif()',
+    '!endif()',
+    '',
+    'if(PROJ_BUILD_TESTS)',
+    '  enable_testing()',
+    '  add_subdirectory(tests)',
+    'endif()',
+    'if(PROJ_BUILD_EXAMPLES)',
+    '  add_subdirectory(examples)',
+    'endif()',
+  ], '綠色是這一篇加的部分。<code>install(TARGETS)</code> 沒寫 <code>DESTINATION</code>，是因為載入 GNUInstallDirs 之後，函式庫檔預設裝到 <code>CMAKE_INSTALL_LIBDIR</code>、<code>FILE_SET HEADERS</code> 預設裝到 <code>CMAKE_INSTALL_INCLUDEDIR</code>。<code>EXPORT projTargets</code> 把 <code>proj</code> 記進一個叫 projTargets 的 export set，下一個 <code>install(EXPORT)</code> 再把這個 set 寫成 <code>projTargets.cmake</code>，並在名字前面加上 <code>proj::</code>。接下來三個指令產生並安裝 <code>projConfig.cmake</code> 和版本檔，產生的檔案先放在 build 目錄，再由 <code>install(FILES)</code> 裝過去。最後的 <code>install(TARGETS proj-cli)</code> 把程式裝到 <code>CMAKE_INSTALL_BINDIR</code>（<code>bin</code>），沒有 <code>EXPORT</code>，所以不會出現在 <code>projTargets.cmake</code> 裡。最後一段建立 uninstall target，見 <code>uninstall.cmake.in</code> 的說明。'],
+
+  ['proj/cmake/', '給 CMake 讀的檔案。這一篇新增兩個樣板。',
+    '第一篇說 <code>cmake/</code> 會放安裝用的樣板，就是這個 <code>projConfig.cmake.in</code>。'],
+
+  ['proj/cmake/projConfig.cmake.in', [
+    '!@PACKAGE_INIT@',
+    '',
+    'include(CMakeFindDependencyMacro)',
+    '# proj 依賴別的函式庫時，在這裡 find_dependency()，例如：',
+    '# find_dependency(fmt 10)',
+    '',
+    '!include(${CMAKE_CURRENT_LIST_DIR}/projTargets.cmake)',
+    'check_required_components(proj)',
+  ], 'Config 檔的樣板，要自己寫。<code>@PACKAGE_INIT@</code> 會被 <code>configure_package_config_file</code> 換成一段輔助程式碼，點右邊安裝結果裡的 <code>projConfig.cmake</code> 可以看到換完的樣子。中間是放 <code>find_dependency()</code> 的地方，<code>proj</code> 目前沒有依賴，所以只留註解。最後載入 <code>projTargets.cmake</code>，<code>proj::proj</code> 就是在那裡定義的。<code>check_required_components</code> 給使用者寫 <code>find_package(proj COMPONENTS ...)</code> 時檢查用，沒有 component 時照寫即可。'],
+
+  ['proj/cmake/uninstall.cmake.in', [
+    '!set(manifest "@CMAKE_BINARY_DIR@/install_manifest.txt")',
+    'if(NOT EXISTS "${manifest}")',
+    '  message(FATAL_ERROR "Cannot find ${manifest}: run cmake --install first")',
+    'endif()',
+    '',
+    '!file(STRINGS "${manifest}" files)',
+    'foreach(file IN LISTS files)',
+    '  if(EXISTS "${file}" OR IS_SYMLINK "${file}")',
+    '    message(STATUS "Uninstalling: ${file}")',
+    '!    file(REMOVE "${file}")',
+    '  else()',
+    '    message(STATUS "Not found: ${file}")',
+    '  endif()',
+    'endforeach()',
+  ], '解除安裝用的樣板，寫法參考 CMake FAQ。<code>configure_file(... @ONLY)</code> 只替換 <code>@CMAKE_BINARY_DIR@</code>，產生 build 目錄裡的 <code>uninstall.cmake</code>；<code>${file}</code> 這些 CMake 變數原樣保留，等執行時才展開。執行時讀 <code>install_manifest.txt</code>，逐一刪掉上面的檔案。頂層用 <code>if(NOT TARGET uninstall)</code> 包住，是因為 <code>proj</code> 被拉進一個本身也有 <code>uninstall</code> 的專案時，兩個同名 target 會衝突。'],
+
+  ['proj-install/', '執行 cmake --install build --prefix ~/proj-install 的結果。',
+    '七個檔案全部由 <code>cmake --install</code> 產生或複製過來，不要手動修改。要改內容，改 <code>proj/</code> 裡的檔案再重新安裝。'],
+
+  ['proj-install/bin/', '程式的安裝位置，對應 CMAKE_INSTALL_BINDIR。',
+    '使用者把 <code>~/proj-install/bin</code> 加進 <code>PATH</code>，就能直接打 <code>proj-cli</code>。'],
+
+  ['proj-install/bin/proj-cli', '編譯好的命令列程式，二進位檔。',
+    '由 <code>install(TARGETS proj-cli)</code> 裝過來。它靜態 link 了 <code>libproj.a</code>，函式庫的程式碼已經在執行檔裡，所以不需要 <code>lib/</code> 也能執行：<code>~/proj-install/bin/proj-cli knob</code> 會印出 <code>Widget(knob)</code>。', '二進位檔'],
+
+  ['proj-install/include/', '公開 header 的安裝位置，對應 CMAKE_INSTALL_INCLUDEDIR。',
+    '使用者的 include 路徑就是這個目錄，所以他們寫 <code>#include &lt;proj/widget.hpp&gt;</code>。'],
+
+  ['proj-install/include/proj/', '和原始碼的 include/proj/ 同一個結構。',
+    '<code>FILE_SET</code> 的 <code>BASE_DIRS include</code> 底下的相對路徑，原樣保留到這裡。'],
+
+  ['proj-install/include/proj/widget.hpp', [
+    '#pragma once',
+    '#include <string>',
+    '',
+    'namespace proj {',
+    '',
+    'class Widget {',
+    'public:',
+    '    explicit Widget(std::string name);',
+    '    std::string describe() const;',
+    '',
+    'private:',
+    '    std::string name_;',
+    '};',
+    '',
+    '}  // namespace proj',
+  ], '原始碼裡 <code>include/proj/widget.hpp</code> 的複本，內容一模一樣。<code>FILE_SET</code> 裡登記的路徑是 <code>include/proj/widget.hpp</code>，減掉 <code>BASE_DIRS</code> 的 <code>include</code>，剩下 <code>proj/widget.hpp</code>，就裝到安裝目錄的 <code>include/proj/widget.hpp</code>。內部 header <code>src/detail/parse.hpp</code> 不在 <code>FILE_SET</code> 裡，所以沒有裝過來。', '從原始碼複製'],
+
+  ['proj-install/lib/', '函式庫檔和 CMake 套件檔，對應 CMAKE_INSTALL_LIBDIR。',
+    '函式庫檔直接放在這裡，CMake 套件檔放在底下的 <code>cmake/proj/</code>。'],
+
+  ['proj-install/lib/libproj.a', '編譯好的靜態函式庫，二進位檔。',
+    '<code>install(TARGETS)</code> 把靜態函式庫裝到 <code>CMAKE_INSTALL_LIBDIR</code>。<code>add_library(proj ...)</code> 沒寫 <code>STATIC</code> 或 <code>SHARED</code>，所以 configure 時加 <code>-DBUILD_SHARED_LIBS=ON</code> 就會改成 <code>libproj.so</code>。', '二進位檔'],
+
+  ['proj-install/lib/cmake/', 'CMake 套件檔的上層目錄。',
+    '<code>find_package</code> 在每個 prefix 底下會找 <code>lib/cmake/&lt;名稱&gt;*/</code>、<code>share/cmake/&lt;名稱&gt;*/</code> 等幾個標準位置，這裡用的是最常見的一種。'],
+
+  ['proj-install/lib/cmake/proj/', 'proj 的 CMake 套件檔都在這裡。',
+    '四個檔案：<code>projConfig.cmake</code> 是入口，<code>projConfigVersion.cmake</code> 檢查版本，<code>projTargets.cmake</code> 定義 <code>proj::proj</code>，<code>projTargets-release.cmake</code> 記錄 Release 版函式庫檔的位置。'],
+
+  ['proj-install/lib/cmake/proj/projConfig.cmake', [
+    '####### Expanded from @PACKAGE_INIT@ by configure_package_config_file() #######',
+    '####### Any changes to this file will be overwritten by the next CMake run ####',
+    '####### The input file was projConfig.cmake.in                            ########',
+    '',
+    '!get_filename_component(PACKAGE_PREFIX_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../" ABSOLUTE)',
+    '',
+    'macro(set_and_check _var _file)',
+    '  set(${_var} "${_file}")',
+    '  if(NOT EXISTS "${_file}")',
+    '    message(FATAL_ERROR "File or directory ${_file} referenced by variable ${_var} does not exist !")',
+    '  endif()',
+    'endmacro()',
+    '',
+    'macro(check_required_components _NAME)',
+    '  foreach(comp ${${_NAME}_FIND_COMPONENTS})',
+    '    if(NOT ${_NAME}_${comp}_FOUND)',
+    '      if(${_NAME}_FIND_REQUIRED_${comp})',
+    '        set(${_NAME}_FOUND FALSE)',
+    '      endif()',
+    '    endif()',
+    '  endforeach()',
+    'endmacro()',
+    '',
+    '####################################################################################',
+    '',
+    'include(CMakeFindDependencyMacro)',
+    '# proj 依賴別的函式庫時，在這裡 find_dependency()，例如：',
+    '# find_dependency(fmt 10)',
+    '',
+    '!include(${CMAKE_CURRENT_LIST_DIR}/projTargets.cmake)',
+    'check_required_components(proj)',
+  ], '<code>find_package(proj)</code> 找到並執行的就是這個檔案。上半部是 <code>@PACKAGE_INIT@</code> 換出來的輔助程式碼：<code>PACKAGE_PREFIX_DIR</code> 從這個檔案自己的位置往上三層（<code>lib/cmake/proj</code>）推出安裝目錄，所以整個安裝目錄搬走也能用。下半部是樣板原樣照抄，關鍵是載入 <code>projTargets.cmake</code> 那一行。', 'CMake 產生'],
+
+  ['proj-install/lib/cmake/proj/projConfigVersion.cmake', [
+    'set(PACKAGE_VERSION "0.1.0")',
+    '',
+    'if(PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION)',
+    '  set(PACKAGE_VERSION_COMPATIBLE FALSE)',
+    'else()',
+    '  # …（省略：從 0.1.0 拆出主版號 0、次版號 1，以及版本範圍的處理）',
+    '',
+    '!    if((PACKAGE_FIND_VERSION_MAJOR STREQUAL CVF_VERSION_MAJOR) AND',
+    '!        (PACKAGE_FIND_VERSION_MINOR STREQUAL CVF_VERSION_MINOR))',
+    '!      set(PACKAGE_VERSION_COMPATIBLE TRUE)',
+    '    else()',
+    '      set(PACKAGE_VERSION_COMPATIBLE FALSE)',
+    '    endif()',
+    '',
+    '    if(PACKAGE_FIND_VERSION STREQUAL PACKAGE_VERSION)',
+    '      set(PACKAGE_VERSION_EXACT TRUE)',
+    '    endif()',
+    '  endif()',
+    'endif()',
+    '',
+    '# …（省略：檢查安裝的版本和使用者是不是都是 64 位元）',
+  ], '<code>find_package(proj 0.1)</code> 帶了版本號時，CMake 先執行這個檔案判斷相容。<code>SameMinorVersion</code> 產生的規則是：主版號和次版號都要相同，所以 0.1.0 能滿足 <code>0.1</code>，不能滿足 <code>0.2</code>。改成 <code>SameMajorVersion</code> 的話，就只比主版號。', '節錄，原檔 85 行'],
+
+  ['proj-install/lib/cmake/proj/projTargets.cmake', [
+    '# …（省略：CMake 版本檢查，以及避免重複定義 proj::proj 的保護）',
+    '',
+    '# Compute the installation prefix relative to this file.',
+    'get_filename_component(_IMPORT_PREFIX "${CMAKE_CURRENT_LIST_FILE}" PATH)',
+    'get_filename_component(_IMPORT_PREFIX "${_IMPORT_PREFIX}" PATH)',
+    'get_filename_component(_IMPORT_PREFIX "${_IMPORT_PREFIX}" PATH)',
+    'get_filename_component(_IMPORT_PREFIX "${_IMPORT_PREFIX}" PATH)',
+    'if(_IMPORT_PREFIX STREQUAL "/")',
+    '  set(_IMPORT_PREFIX "")',
+    'endif()',
+    '',
+    '# Create imported target proj::proj',
+    '!add_library(proj::proj STATIC IMPORTED)',
+    '',
+    'set_target_properties(proj::proj PROPERTIES',
+    '!  INTERFACE_COMPILE_FEATURES "cxx_std_17"',
+    ')',
+    '',
+    'if(NOT CMAKE_VERSION VERSION_LESS "3.23.0")',
+    '  target_sources(proj::proj',
+    '    INTERFACE',
+    '      FILE_SET "HEADERS"',
+    '      TYPE "HEADERS"',
+    '!      BASE_DIRS "${_IMPORT_PREFIX}/include"',
+    '      FILES "${_IMPORT_PREFIX}/include/proj/widget.hpp"',
+    '  )',
+    '',
+    'else()',
+    '  set_property(TARGET proj::proj',
+    '    APPEND PROPERTY INTERFACE_INCLUDE_DIRECTORIES',
+    '      "${_IMPORT_PREFIX}/include"',
+    '  )',
+    'endif()',
+    '',
+    '# Load information for each installed configuration.',
+    'file(GLOB _cmake_config_files "${CMAKE_CURRENT_LIST_DIR}/projTargets-*.cmake")',
+    'foreach(_cmake_config_file IN LISTS _cmake_config_files)',
+    '  include("${_cmake_config_file}")',
+    'endforeach()',
+    'unset(_cmake_config_file)',
+    'unset(_cmake_config_files)',
+    '',
+    '# Cleanup temporary variables.',
+    'set(_IMPORT_PREFIX)',
+    '',
+    '# …（省略：檢查函式庫檔是否真的存在）',
+  ], '<code>install(EXPORT)</code> 產生的檔案，<code>proj::proj</code> 在這裡誕生：一個 <code>IMPORTED</code> 的靜態函式庫，帶著第一篇在 <code>proj</code> 身上設的 <code>cxx_std_17</code> 和公開 header。<code>_IMPORT_PREFIX</code> 一樣是從檔案位置往上推出來的。函式庫檔的實際位置不在這裡，而是在最後用 <code>file(GLOB)</code> 載入的 <code>projTargets-*.cmake</code>，每種建置設定一個檔。', '節錄，原檔 122 行'],
+
+  ['proj-install/lib/cmake/proj/projTargets-release.cmake', [
+    '#----------------------------------------------------------------',
+    '# Generated CMake target import file for configuration "Release".',
+    '#----------------------------------------------------------------',
+    '',
+    '# Commands may need to know the format version.',
+    'set(CMAKE_IMPORT_FILE_VERSION 1)',
+    '',
+    '# Import target "proj::proj" for configuration "Release"',
+    'set_property(TARGET proj::proj APPEND PROPERTY IMPORTED_CONFIGURATIONS RELEASE)',
+    'set_target_properties(proj::proj PROPERTIES',
+    '  IMPORTED_LINK_INTERFACE_LANGUAGES_RELEASE "CXX"',
+    '!  IMPORTED_LOCATION_RELEASE "${_IMPORT_PREFIX}/lib/libproj.a"',
+    '  )',
+    '',
+    'list(APPEND _cmake_import_check_targets proj::proj )',
+    'list(APPEND _cmake_import_check_files_for_proj::proj "${_IMPORT_PREFIX}/lib/libproj.a" )',
+    '',
+    '# Commands beyond this point should not need to know the version.',
+    'set(CMAKE_IMPORT_FILE_VERSION)',
+  ], 'Release 版的函式庫檔在哪裡。檔名的 release 來自建置時的 <code>CMAKE_BUILD_TYPE=Release</code>。如果之後用 Debug 再建一次、安裝到同一個目錄，會多一個 <code>projTargets-debug.cmake</code>，兩種版本可以並存，使用者依自己的建置設定拿到對應的那一個。', 'CMake 產生'],
+
+  ['consumer/', '一個使用 proj 的外部專案，和 proj 的原始碼完全無關。',
+    '它只知道安裝目錄在哪裡，configure 時用 <code>-DCMAKE_PREFIX_PATH=$HOME/proj-install</code> 告訴 CMake。'],
+
+  ['consumer/CMakeLists.txt', [
+    'cmake_minimum_required(VERSION 3.23)',
+    'project(app LANGUAGES CXX)',
+    '',
+    '!find_package(proj 0.1 REQUIRED)',
+    '',
+    'add_executable(app main.cpp)',
+    '!target_link_libraries(app PRIVATE proj::proj)',
+  ], '使用者只寫兩行：<code>find_package(proj 0.1 REQUIRED)</code> 找到套件並檢查版本，<code>target_link_libraries</code> link <code>proj::proj</code>。include 路徑、函式庫檔、C++17 的要求全部跟著 <code>proj::proj</code> 過來。<code>REQUIRED</code> 讓找不到時直接在 configure 階段報錯。'],
+
+  ['consumer/main.cpp', [
+    '!#include <proj/widget.hpp>',
+    '#include <iostream>',
+    '',
+    'int main() {',
+    '    std::cout << proj::Widget("  from find_package  ").describe() << \'\\n\';',
+    '}',
+  ], '實際編譯時的 include 路徑只有 <code>-isystem ~/proj-install/include</code>，看不到 <code>proj</code> 的原始碼樹。這支程式能編譯，就證明公開 header 自給自足。執行結果是 <code>Widget(from find_package)</code>。'],
+];
+
+const ROOT_TAG = { 'proj/': '你寫的', 'proj-install/': 'cmake --install 產生', 'consumer/': '使用者寫的' };
+const $ = id => document.getElementById(id);
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const isDir = p => p.endsWith('/');
+const parts = p => p.split('/').filter(Boolean);
+const depth = p => parts(p).length - 1;
+const name = p => parts(p).pop() + (isDir(p) ? '/' : '');
+const state = { sel: 'proj/CMakeLists.txt' };
+
+// 依深度算出 ├── └── │ 的連接線；深度 0 是三個根目錄
+function treeLines() {
+  const lastAt = [];
+  return ENTRIES.map(([p], i) => {
+    const d = depth(p);
+    if (d === 0) return { p, g: '' };
+    let last = true;
+    for (let j = i + 1; j < ENTRIES.length; j++) {
+      const dj = depth(ENTRIES[j][0]);
+      if (dj <= d) { last = dj < d; break; }
+    }
+    let g = '';
+    for (let k = 1; k < d; k++) g += lastAt[k] ? '    ' : '│   ';
+    g += last ? '└── ' : '├── ';
+    lastAt[d] = last;
+    return { p, g };
+  });
+}
+
+function render() {
+  $('tree').innerHTML = treeLines().map(({ p, g }) => {
+    let cls = isDir(p) ? 'dir' : '';
+    if (depth(p) === 0) cls += ' root';
+    if (p === state.sel) cls += ' on';
+    const tag = ROOT_TAG[p] ? `  <span class="tag">${ROOT_TAG[p]}</span>` : '';
+    return `<button type="button" role="listitem" class="${cls}" data-p="${p}" aria-pressed="${p === state.sel}"><span class="g">${g}</span><span class="nm">${esc(name(p))}</span>${tag}</button>`;
+  }).join('');
+
+  const [p, body, say, sub] = ENTRIES.find(e => e[0] === state.sel);
+  $('file-name').textContent = p;
+  if (Array.isArray(body)) {
+    $('file-sub').textContent = sub || body.length + ' 行';
+    $('file-body').innerHTML = `<pre class="code">${body.map(l =>
+      l.startsWith('!') ? `<b>${esc(l.slice(1))}</b>`
+      : l.trim().startsWith('# …') ? `<span class="c">${esc(l)}</span>`
+      : esc(l)).join('\n')}</pre>`;
+  } else {
+    $('file-sub').textContent = sub || '資料夾';
+    $('file-body').innerHTML = `<p class="dir-note">${esc(body)}</p>`;
+  }
+  $('say').innerHTML = say;
+}
+
+$('tree').addEventListener('click', e => {
+  const b = e.target.closest('button[data-p]');
+  if (!b) return;
+  state.sel = b.dataset.p;
+  render();
+});
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>打包成 deb：CPack</title>
+<meta name="description" content="用 CMake 內建的 CPack，把同一份安裝規則打包成 libproj-dev 和 proj-tools 兩個 .deb，用 apt 安裝和移除。點開打包結果，看套件裡的 control 檔和每個檔案。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
+<style>
+.work.cpack-work { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); }
+/* IBM Plex Mono 沒有框線字元，預設會掉到 CJK 等寬字型而變成全形寬，目錄樹就對不齊；改讓框線字元掉到半形的等寬字型。 */
+.tree-font, .tree button, .file .code { font-family: "IBM Plex Mono", "DejaVu Sans Mono", Menlo, Consolas, "Noto Sans Mono CJK TC", monospace; }
+
+/* 左欄：可以點的目錄樹，兩個根目錄 */
+.tree { margin: 0; padding: 0.5rem 0.4rem; background: var(--bg); overflow-x: auto; flex: 1; }
+.tree button { display: block; width: 100%; text-align: left; border: 0; border-radius: 3px; padding: 0 0.35rem; font-size: 0.8rem; line-height: 1.7; white-space: pre; color: var(--ink); }
+.tree button:hover:not(.on) .nm { text-decoration: underline; text-underline-offset: 0.2em; }
+.tree button .g { color: var(--muted); }
+.tree button.dir .nm { font-weight: 600; }
+.tree button.root { margin-top: 0.6rem; }
+.tree button.root:first-child { margin-top: 0; }
+.tree button .tag { color: var(--muted); font-size: 0.72rem; font-family: var(--font-body); }
+.tree button.on { background: var(--mark); }
+
+/* 右欄：檔案內容 */
+.file .code { flex: 1; border-radius: 0 0 4px 4px; font-size: 0.76rem; }
+.file .code b { font-weight: 600; }
+.file .code .c { color: var(--muted); }
+.file .dir-note { padding: 0.75rem; font-size: 0.9rem; flex: 1; background: var(--bg); border-radius: 0 0 4px 4px; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← CMake 實務</a>
+    <h1>打包成 deb：CPack</h1>
+    <p class="lead"><a href="../install/">install 篇</a>的 <code>cmake --install</code> 直接把檔案放進目錄，系統不知道裝了什麼，解除安裝只能靠建置目錄裡的清單。這一篇用 CMake 內建的 CPack，把同一份安裝規則打包成兩個 <code>.deb</code>：<code>libproj-dev</code> 給要寫程式 link 函式庫的人，<code>proj-tools</code> 給只想執行程式的人。安裝和移除都交給 apt。</p>
+  </header>
+
+  <section class="prose">
+    <h2>Debian 怎麼拆套件</h2>
+    <p>Debian 不會把一個專案打成一個大套件，而是依「誰需要」拆開。以實際電腦上裝的套件為例：</p>
+    <div class="table-wrap">
+      <table class="cmp">
+        <thead><tr><th>套件</th><th>放什麼</th><th>給誰</th><th>例子</th></tr></thead>
+        <tbody>
+          <tr><td class="name"><code>libfoo23</code></td><td>執行期的 <code>.so</code>，名稱帶版本號</td><td>執行程式的時候</td><td><code>libprotobuf23</code> 裡的 <code>libprotobuf.so.23</code></td></tr>
+          <tr><td class="name"><code>libfoo-dev</code></td><td>header、<code>.a</code>、CMake 和 pkg-config 設定檔</td><td>要寫程式 link 它的人</td><td><code>libfmt-dev</code>、<code>libgtest-dev</code>，裡面都沒有 <code>bin/</code></td></tr>
+          <tr><td class="name"><code>foo</code>、<code>foo-tools</code></td><td>給人執行的程式</td><td>一般使用者</td><td><code>/usr/bin/curl</code> 在 <code>curl</code> 套件，不在 <code>libcurl4-openssl-dev</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><code>-dev</code> 套件裡唯一會出現的執行檔，是 <code>libpng-config</code>、<code>curl-config</code> 這類小腳本，用來在編譯時印出 include 和 link 參數，屬於開發用的檔案，不是給一般使用者執行的程式。</p>
+    <p>照這個慣例，<code>proj</code> 拆成兩個套件：<code>libproj-dev</code> 放 header、<code>libproj.a</code> 和 CMake 套件檔；<code>proj-tools</code> 放 <code>proj-cli</code>。<code>proj</code> 是靜態函式庫，<code>proj-cli</code> 執行時不需要任何 <code>proj</code> 的 <code>.so</code>，所以不必有 <code>libproj0</code> 這種執行期套件。</p>
+  </section>
+
+  <section class="prose">
+    <h2>加上 CPack 設定</h2>
+    <p>在 install 篇的頂層 <code>CMakeLists.txt</code> 上改兩處：每個 <code>install()</code> 標上它屬於哪一組，再加一段 CPack 設定。</p>
+    <pre class="code">1  每個 install() 加上 COMPONENT                    <span class="c"># 函式庫的檔案歸 dev，程式歸 tools</span>
+2  set(CPACK_GENERATOR DEB)                          <span class="c"># 打包成 .deb</span>
+3  set(CPACK_DEB_COMPONENT_INSTALL ON)               <span class="c"># 一個 component 打成一個 .deb</span>
+4  set(CPACK_DEBIAN_DEV_PACKAGE_NAME libproj-dev)    <span class="c"># 每個 component 的套件名稱</span>
+5  set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)            <span class="c"># 自動算出程式執行時依賴的套件</span>
+6  include(CPack)                                    <span class="c"># 放在所有 CPACK_ 設定之後</span></pre>
+    <p><code>include(CPack)</code> 一定要放在最後：它在被 include 的那一刻讀取所有 <code>CPACK_</code> 變數，產生建置目錄裡的 <code>CPackConfig.cmake</code>，之後才設的變數不會生效。這整段也放在 <code>if(PROJ_INSTALL)</code> 裡，<code>proj</code> 被別人拉進去時，不會順便產生打包設定。</p>
+    <p>下面左邊的 <code>proj/</code> 是這一篇改動的檔案；<code>build/</code> 底下是實際打包出來的兩個 <code>.deb</code>，展開成套件裡的內容：<code>DEBIAN/</code> 是給 dpkg 看的套件資訊，<code>usr/</code> 是安裝後會放到系統上的檔案。</p>
+  </section>
+
+  <section class="bench" aria-label="打包前後的檔案">
+    <div class="row work cpack-work">
+      <div class="panel">
+        <div class="panel-head">檔案<span class="sub">點檔案看內容</span></div>
+        <div class="tree" id="tree" role="list"></div>
+      </div>
+      <div class="panel file">
+        <div class="panel-head"><span id="file-name"></span><span class="sub" id="file-sub"></span></div>
+        <div id="file-body"></div>
+      </div>
+    </div>
+    <div class="row"><p class="say" id="say"></p></div>
+  </section>
+
+  <section class="prose">
+    <h2>打包、檢查、安裝、移除</h2>
+    <pre class="code"><span class="c"># 打包：CMAKE_INSTALL_PREFIX 要在 configure 時給 /usr</span>
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build --target package
+
+<span class="c"># 裝之前先看內容，不需要 root</span>
+dpkg-deb -f build/proj-tools_0.1.0_amd64.deb    <span class="c"># 套件資訊</span>
+dpkg -c build/libproj-dev_0.1.0_amd64.deb       <span class="c"># 檔案清單</span>
+
+<span class="c"># 安裝和移除</span>
+sudo apt install ./build/libproj-dev_0.1.0_amd64.deb ./build/proj-tools_0.1.0_amd64.deb
+dpkg -L proj-tools                              <span class="c"># 這個套件裝了哪些檔案</span>
+sudo apt remove proj-tools libproj-dev</pre>
+    <p><code>package</code> 這個 target 等於在建置目錄執行 <code>cpack</code>，兩個 <code>.deb</code> 會產生在 <code>build/</code> 裡。<code>apt install</code> 的路徑要以 <code>./</code> 或 <code>/</code> 開頭，apt 才知道這是本機的檔案，不是套件庫裡的套件名稱。用 apt 而不是 <code>dpkg -i</code> 安裝，好處是 apt 會檢查 <code>Depends</code>，缺的套件會一起從套件庫裝好。</p>
+    <p>移除時，dpkg 依自己的紀錄刪掉這個套件的每個檔案，變空的目錄也會一起清掉，不需要建置目錄，也不需要清單。這就是 install 篇說「要可靠地安裝和移除，就打包」的原因。</p>
+  </section>
+
+  <section class="prose">
+    <h2>幾個要知道的細節</h2>
+    <p><strong><code>CMAKE_INSTALL_PREFIX=/usr</code> 要在 configure 時給。</strong>CPack 打 deb 時，預設把檔案放到 <code>/usr</code> 底下；但 GNUInstallDirs 是在 configure 時，依當時的 prefix 算出目錄名稱。沒給這個參數的話，prefix 是預設的 <code>/usr/local</code>，算出 <code>lib</code>，套件裡的函式庫就會在 <code>/usr/lib/</code>，而不是 Debian 慣用的 <code>/usr/lib/x86_64-linux-gnu/</code>。兩種實際都打包過，差別只在這個參數。</p>
+    <p><strong>每個 <code>install()</code> 都要有 <code>COMPONENT</code>。</strong>漏寫的檔案會被歸到一個叫 <code>Unspecified</code> 的 component。實際把 <code>proj-cli</code> 的 <code>COMPONENT tools</code> 拿掉再打包，<code>proj-tools</code> 就不見了，多出一個 <code>proj-unspecified_0.1.0_amd64.deb</code>。<code>COMPONENT</code> 寫在 <code>FILE_SET HEADERS</code> 前面，對 header 也有效，所以 <code>install(TARGETS proj)</code> 寫一次就夠了。</p>
+    <p><strong>依賴有兩種來源。</strong><code>proj-tools</code> 的 <code>Depends</code> 是 <code>SHLIBDEPS</code> 自動算的：<code>dpkg-shlibdeps</code> 檢查 <code>proj-cli</code> 實際 link 了哪些 <code>.so</code>，查出 <code>libc6</code>、<code>libgcc-s1</code>、<code>libstdc++6</code>；裡面沒有 libproj，因為函式庫是靜態 link 進去的<span class="sn"><code>dpkg-shlibdeps</code> 屬於 <code>dpkg-dev</code> 套件，打包的機器上要先裝好。</span>。<code>libproj-dev</code> 沒有依賴，因為 <code>proj</code> 沒用到別的函式庫。如果 <code>proj</code> 寫了 <code>target_link_libraries(proj PUBLIC fmt::fmt)</code>，就要手動加 <code>set(CPACK_DEBIAN_DEV_PACKAGE_DEPENDS "libfmt-dev")</code>。這是 install 篇 <code>find_dependency(fmt)</code> 在套件層級的對應：一個讓 <code>find_package</code> 找得到 fmt，一個讓 apt 先把 fmt 裝好。</p>
+    <p><strong>只裝 <code>libproj-dev</code> 也能用。</strong>實際只解開 <code>libproj-dev</code>、不裝 <code>proj-tools</code>，外部專案照樣 <code>find_package(proj)</code> 成功。這是 install 篇把程式排除在 export set 之外的好處：如果 <code>proj-cli</code> 被匯出，<code>projTargets.cmake</code> 會要求 <code>/usr/bin/proj-cli</code> 存在，沒裝 <code>proj-tools</code> 的人 <code>find_package</code> 就會失敗。</p>
+    <p><strong>描述的第一行是共用的。</strong>Debian 套件描述的第一行，是 <code>apt search</code> 列出的那行摘要。用 CMake 4.4 實測，CPack 打 deb 時第一行一律是 <code>CPACK_PACKAGE_DESCRIPTION_SUMMARY</code>；各 component 的 <code>CPACK_COMPONENT_&lt;元件&gt;_DESCRIPTION</code> 只會變成第二行之後的詳細說明。試過 deb 專用的 <code>CPACK_DEBIAN_&lt;元件&gt;_DESCRIPTION</code>，也試過在說明裡換行，結果都一樣。所以摘要要寫成兩個套件都適用的一句。</p>
+    <p><strong>這是給內部發佈用的套件。</strong>CPack 產生的 <code>.deb</code> 適合發給同事、放進公司內部的 apt 套件庫，或當成 CI 的產物。要進 Debian、Ubuntu 的官方套件庫，要依 Debian 自己的打包流程，由套件維護者處理；那時 CMake 這邊提供的，是寫好的 install 規則。</p>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>打包就是把 install 規則分組再裝箱：每個 <code>install()</code> 標上 <code>COMPONENT</code>，CPack 依 component 打成多個 <code>.deb</code>，套件名稱、section 和依賴用 <code>CPACK_DEBIAN_</code> 開頭的變數設定。照 Debian 的慣例，開發用的檔案放 <code>-dev</code>，程式放另一個套件。安裝和移除交給 apt，系統會記錄每一個檔案。</p>
+    <p>系列的下一篇是 CMakePresets.json：把 <code>-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr</code> 這類每次都要打的參數寫成 preset。</p>
+    <p>沒有涵蓋的部分：共享函式庫要再拆一個帶 soname 版本號的執行期套件，例如 <code>libproj0</code>；安裝前後要執行的腳本（<code>postinst</code>、<code>prerm</code>）；套件簽章和架設 apt 套件庫；rpm 的打包方式和 deb 類似，但這一頁沒有實測。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+
+  <p class="foot">來源：CMake 文件：CPack、CPack DEB Generator、<code>install()</code>（<code>COMPONENT</code>）、GNUInstallDirs；Debian Policy Manual 第 8 章〈Shared libraries〉。</p>
+</main>
+
+<script>
+// 每一項是 [深度、名稱、內容、說明、右上角的小字（選填）]。名稱結尾是 / 的是資料夾，內容是文字說明；
+// 檔案的內容是程式碼（開頭 ! 的行是重點），內容是字串的檔案是二進位檔。
+const ENTRIES = [
+  [0, 'proj/', '只列這一篇改動的檔案，其他檔案和 install 篇相同。',
+    '這一篇只改頂層 <code>CMakeLists.txt</code>：每個 <code>install()</code> 加上 <code>COMPONENT</code>，再加一段 CPack 設定。'],
+
+  [1, 'CMakeLists.txt', [
+    "cmake_minimum_required(VERSION 3.23)",
+    "project(proj VERSION 0.1.0 LANGUAGES CXX)",
+    "",
+    "include(cmake/Warnings.cmake)",
+    "",
+    "option(PROJ_BUILD_TESTS    \"Build proj tests\"    ${PROJECT_IS_TOP_LEVEL})",
+    "option(PROJ_BUILD_EXAMPLES \"Build proj examples\" ${PROJECT_IS_TOP_LEVEL})",
+    "option(PROJ_INSTALL        \"Install proj\"        ${PROJECT_IS_TOP_LEVEL})",
+    "",
+    "add_library(proj)",
+    "add_library(proj::proj ALIAS proj)",
+    "",
+    "target_sources(proj",
+    "  PRIVATE",
+    "    src/widget.cpp",
+    "  PUBLIC",
+    "    FILE_SET HEADERS",
+    "    BASE_DIRS include",
+    "    FILES include/proj/widget.hpp",
+    ")",
+    "target_compile_features(proj PUBLIC cxx_std_17)",
+    "proj_set_warnings(proj)",
+    "",
+    "add_executable(proj-cli apps/main.cpp)",
+    "target_link_libraries(proj-cli PRIVATE proj::proj)",
+    "proj_set_warnings(proj-cli)",
+    "",
+    "if(PROJ_INSTALL)",
+    "  include(GNUInstallDirs)",
+    "  include(CMakePackageConfigHelpers)",
+    "",
+    "  install(TARGETS proj",
+    "    EXPORT projTargets",
+    "!    COMPONENT dev",
+    "    FILE_SET HEADERS",
+    "  )",
+    "  install(EXPORT projTargets",
+    "    NAMESPACE proj::",
+    "    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/proj",
+    "!    COMPONENT dev",
+    "  )",
+    "",
+    "  configure_package_config_file(",
+    "    cmake/projConfig.cmake.in",
+    "    ${CMAKE_CURRENT_BINARY_DIR}/projConfig.cmake",
+    "    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/proj",
+    "  )",
+    "  write_basic_package_version_file(",
+    "    ${CMAKE_CURRENT_BINARY_DIR}/projConfigVersion.cmake",
+    "    COMPATIBILITY SameMinorVersion",
+    "  )",
+    "  install(FILES",
+    "    ${CMAKE_CURRENT_BINARY_DIR}/projConfig.cmake",
+    "    ${CMAKE_CURRENT_BINARY_DIR}/projConfigVersion.cmake",
+    "    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/proj",
+    "!    COMPONENT dev",
+    "  )",
+    "",
+    "!  install(TARGETS proj-cli COMPONENT tools)",
+    "",
+    "  if(NOT TARGET uninstall)",
+    "    configure_file(cmake/uninstall.cmake.in uninstall.cmake @ONLY)",
+    "    add_custom_target(uninstall",
+    "      COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_BINARY_DIR}/uninstall.cmake",
+    "    )",
+    "  endif()",
+    "",
+    "!  set(CPACK_PACKAGE_CONTACT \"Your Name <you@example.com>\")",
+    "!  set(CPACK_PACKAGE_DESCRIPTION_SUMMARY \"Widget library\")",
+    "!  set(CPACK_GENERATOR DEB)",
+    "!  set(CPACK_DEB_COMPONENT_INSTALL ON)",
+    "!  set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)",
+    "!  set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)",
+    "",
+    "!  set(CPACK_DEBIAN_DEV_PACKAGE_NAME libproj-dev)",
+    "!  set(CPACK_DEBIAN_DEV_PACKAGE_SECTION libdevel)",
+    "!  set(CPACK_COMPONENT_DEV_DESCRIPTION \"Headers, static library and CMake package files.\")",
+    "",
+    "!  set(CPACK_DEBIAN_TOOLS_PACKAGE_NAME proj-tools)",
+    "!  set(CPACK_DEBIAN_TOOLS_PACKAGE_SECTION utils)",
+    "!  set(CPACK_COMPONENT_TOOLS_DESCRIPTION \"The proj-cli command-line tool.\")",
+    "",
+    "!  include(CPack)",
+    "endif()",
+    "",
+    "if(PROJ_BUILD_TESTS)",
+    "  enable_testing()",
+    "  add_subdirectory(tests)",
+    "endif()",
+    "if(PROJ_BUILD_EXAMPLES)",
+    "  add_subdirectory(examples)",
+    "endif()",
+  ], '綠色是這一篇加的部分。<code>install(TARGETS proj)</code>、<code>install(EXPORT)</code> 和 <code>install(FILES)</code> 標成 <code>dev</code>，<code>install(TARGETS proj-cli)</code> 標成 <code>tools</code>，這兩組各打成一個 <code>.deb</code>。CPack 設定分三段：共用的設定，以及 <code>DEV</code>、<code>TOOLS</code> 兩個 component 各自的套件名稱、section 和說明。變數名稱裡的 component 一律大寫。<code>CPACK_DEBIAN_FILE_NAME DEB-DEFAULT</code> 讓檔名照 Debian 的慣例寫成「套件名_版本_架構.deb」。'],
+
+  [0, 'build/', '執行 cmake --build build --target package 的結果。',
+    '兩個 <code>.deb</code>。用 <code>dpkg -c</code> 看檔案清單、<code>dpkg-deb -f</code> 看套件資訊，都不需要 root，也不會真的安裝。這裡把兩個套件展開成目錄，方便看裡面有什麼。'],
+
+  [1, 'libproj-dev_0.1.0_amd64.deb/', '給要寫程式 link 函式庫的人：header、靜態函式庫、CMake 套件檔。',
+    '整個檔案 6262 bytes。裝了它，<code>find_package(proj)</code> 就找得到；它不包含 <code>proj-cli</code>。', '.deb'],
+
+  [2, 'DEBIAN/', '給 dpkg 看的套件資訊，不會被裝到系統上。',
+    '<code>control</code> 是套件資訊，<code>md5sums</code> 是每個檔案的檢查碼，都是 CPack 產生的。'],
+
+  [3, 'control', [
+    "Architecture: amd64",
+    "Description: Widget library",
+    " Headers, static library and CMake package files.",
+    "Maintainer: Your Name <you@example.com>",
+    "!Package: libproj-dev",
+    "Priority: optional",
+    "!Section: libdevel",
+    "!Version: 0.1.0",
+    "Installed-Size: 45",
+  ], '<code>Package</code> 來自 <code>CPACK_DEBIAN_DEV_PACKAGE_NAME</code>，<code>Version</code> 來自 <code>project(proj VERSION 0.1.0)</code>，<code>Section</code> 是 <code>libdevel</code>，Debian 給開發用函式庫的分類。沒有 <code>Depends</code>，因為 <code>proj</code> 沒用到別的函式庫。<code>Description</code> 第一行是共用的摘要，第二行才是這個 component 自己的說明。', 'CPack 產生'],
+
+  [3, 'md5sums', [
+    "b66ad3505bc20148012f4be9443bbb98  usr/include/proj/widget.hpp",
+    "57e11a6bd02158b7fb1f3060789cb34e  usr/lib/x86_64-linux-gnu/cmake/proj/projConfig.cmake",
+    "4e0497de0050ec623ea725af0a82d495  usr/lib/x86_64-linux-gnu/cmake/proj/projConfigVersion.cmake",
+    "f0c7a7073f73c8daa795eb6845e3bb5b  usr/lib/x86_64-linux-gnu/cmake/proj/projTargets-release.cmake",
+    "6ca398e894324eab59b2d96858dfd3f1  usr/lib/x86_64-linux-gnu/cmake/proj/projTargets.cmake",
+    "bf33e450446c72b61ea887e2477ed5cb  usr/lib/x86_64-linux-gnu/libproj.a",
+  ], '套件裡每個檔案的 MD5 檢查碼。安裝之後可以用 <code>dpkg --verify libproj-dev</code> 檢查檔案有沒有被改過。', 'CPack 產生'],
+
+  [2, 'usr/', '安裝後放到系統上的檔案，從 / 開始對應。',
+    'CPack 打 deb 時預設把檔案放在 <code>/usr</code> 底下。'],
+
+  [3, 'include/proj/', '公開 header，安裝後在 /usr/include/proj/。',
+    '因為 <code>/usr/include</code> 是編譯器預設會找的位置，使用者連 include 路徑都不用設，就能 <code>#include &lt;proj/widget.hpp&gt;</code>。'],
+
+  [4, 'widget.hpp', 'install 篇 include/proj/widget.hpp 的同一份檔案。',
+    '內容和原始碼的 <code>include/proj/widget.hpp</code> 一模一樣，由 <code>FILE_SET HEADERS</code> 裝進來，歸在 <code>dev</code>。', '同 install 篇'],
+
+  [3, 'lib/x86_64-linux-gnu/', '函式庫和 CMake 套件檔，Debian 的 multiarch 目錄。',
+    'configure 時給了 <code>-DCMAKE_INSTALL_PREFIX=/usr</code>，GNUInstallDirs 才會算出 <code>lib/x86_64-linux-gnu</code>。沒給的話這裡會是 <code>lib</code>。'],
+
+  [4, 'libproj.a', '編譯好的靜態函式庫，二進位檔。',
+    '使用者 link <code>proj::proj</code> 時用的就是這個檔案。', '二進位檔'],
+
+  [4, 'cmake/proj/', 'find_package(proj) 找到的四個 CMake 套件檔。',
+    '<code>/usr/lib/x86_64-linux-gnu/cmake/proj/</code> 是 <code>find_package</code> 預設就會找的位置，所以從套件裝的，使用者也不用設 <code>CMAKE_PREFIX_PATH</code>。'],
+
+  [5, 'projConfig.cmake', [
+    "",
+    "####### Expanded from @PACKAGE_INIT@ by configure_package_config_file() #######",
+    "####### Any changes to this file will be overwritten by the next CMake run ####",
+    "####### The input file was projConfig.cmake.in                            ########",
+    "",
+    "get_filename_component(PACKAGE_PREFIX_DIR \"${CMAKE_CURRENT_LIST_DIR}/../../../../\" ABSOLUTE)",
+    "!",
+    "!# Use original install prefix when loaded through a \"/usr move\"",
+    "!# cross-prefix symbolic link such as /lib -> /usr/lib.",
+    "!get_filename_component(_realCurr \"${CMAKE_CURRENT_LIST_DIR}\" REALPATH)",
+    "!get_filename_component(_realOrig \"/usr/lib/x86_64-linux-gnu/cmake/proj\" REALPATH)",
+    "!if(_realCurr STREQUAL _realOrig)",
+    "!  set(PACKAGE_PREFIX_DIR \"/usr\")",
+    "!endif()",
+    "unset(_realOrig)",
+    "unset(_realCurr)",
+    "",
+    "macro(set_and_check _var _file)",
+    "  set(${_var} \"${_file}\")",
+    "  if(NOT EXISTS \"${_file}\")",
+    "    message(FATAL_ERROR \"File or directory ${_file} referenced by variable ${_var} does not exist !\")",
+    "  endif()",
+    "endmacro()",
+    "",
+    "macro(check_required_components _NAME)",
+    "  foreach(comp ${${_NAME}_FIND_COMPONENTS})",
+    "    if(NOT ${_NAME}_${comp}_FOUND)",
+    "      if(${_NAME}_FIND_REQUIRED_${comp})",
+    "        set(${_NAME}_FOUND FALSE)",
+    "      endif()",
+    "    endif()",
+    "  endforeach()",
+    "endmacro()",
+    "",
+    "####################################################################################",
+    "",
+    "include(CMakeFindDependencyMacro)",
+    "# proj 依賴別的函式庫時，在這裡 find_dependency()，例如：",
+    "# find_dependency(fmt 10)",
+    "",
+    "include(${CMAKE_CURRENT_LIST_DIR}/projTargets.cmake)",
+    "check_required_components(proj)",
+  ], '和 install 篇的版本相比多了兩處。第一，往上推 prefix 的路徑多一層 <code>../</code>，因為多了 <code>x86_64-linux-gnu</code> 這一層。第二，綠色的那一段：安裝位置是 <code>/usr</code> 時，CMake 會加上這段處理，萬一檔案是透過 <code>/lib → /usr/lib</code> 這類符號連結載入的，就改用原本的 <code>/usr</code>。只有檔案真的在 <code>/usr</code> 時才會生效，所以把套件解到別的目錄，一樣可以從檔案自己的位置推出 prefix。', 'CPack 產生'],
+
+  [5, 'projConfigVersion.cmake', '和 install 篇產生的版本檢查檔相同。',
+    '版本規則一樣是 <code>SameMinorVersion</code>。內容見 <a href="../install/">install 篇</a>。', '同 install 篇'],
+
+  [5, 'projTargets.cmake', '和 install 篇相同，只差往上推 prefix 的層數。',
+    '多了 <code>x86_64-linux-gnu</code> 這一層，往上推 prefix 的 <code>get_filename_component</code> 從 4 行變成 5 行。其他內容見 <a href="../install/">install 篇</a>。', '同 install 篇'],
+
+  [5, 'projTargets-release.cmake', '和 install 篇相同。',
+    '記錄 Release 版 <code>libproj.a</code> 的位置。內容見 <a href="../install/">install 篇</a>。', '同 install 篇'],
+
+  [1, 'proj-tools_0.1.0_amd64.deb/', '給只想執行程式的人：只有 proj-cli。',
+    '整個檔案 5540 bytes。它不依賴 <code>libproj-dev</code>：<code>proj-cli</code> 已經把函式庫靜態 link 進去了。', '.deb'],
+
+  [2, 'DEBIAN/', '給 dpkg 看的套件資訊，不會被裝到系統上。',
+    '和 <code>libproj-dev</code> 一樣有 <code>control</code> 和 <code>md5sums</code>。'],
+
+  [3, 'control', [
+    "Architecture: amd64",
+    "!Depends: libc6 (>= 2.34), libgcc-s1 (>= 3.0), libstdc++6 (>= 5.2)",
+    "Description: Widget library",
+    " The proj-cli command-line tool.",
+    "Maintainer: Your Name <you@example.com>",
+    "!Package: proj-tools",
+    "Priority: optional",
+    "!Section: utils",
+    "Version: 0.1.0",
+    "Installed-Size: 26",
+  ], '<code>Depends</code> 是 <code>CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON</code> 自動算出來的：<code>dpkg-shlibdeps</code> 檢查 <code>proj-cli</code> 實際用到的 <code>.so</code>，查出 C 和 C++ 的執行期函式庫，以及最低版本。<code>Section</code> 是 <code>utils</code>，Debian 給工具程式的分類。', 'CPack 產生'],
+
+  [3, 'md5sums', [
+    "4c36ec7bdbf483bc00461247ebaee181  usr/bin/proj-cli",
+  ], '只有一個檔案的檢查碼。', 'CPack 產生'],
+
+  [2, 'usr/bin/', '程式，安裝後在 /usr/bin/。',
+    '<code>/usr/bin</code> 本來就在 <code>PATH</code> 裡，裝好直接打 <code>proj-cli</code> 就能執行。'],
+
+  [3, 'proj-cli', '編譯好的命令列程式，二進位檔。',
+    '歸在 <code>tools</code> component。少了 <code>COMPONENT tools</code> 的話，它會被歸到 <code>Unspecified</code>，打出一個叫 <code>proj-unspecified</code> 的套件。', '二進位檔'],
+];
+
+const ROOT_TAG = { 'proj/': '你寫的', 'build/': 'cpack 產生' };
+const $ = id => document.getElementById(id);
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const isDir = n => n.endsWith('/');
+const state = { sel: 1 };
+
+// 依深度算出 ├── └── │ 的連接線；深度 0 是兩個根目錄
+function treeLines() {
+  const lastAt = [];
+  return ENTRIES.map(([d], i) => {
+    if (d === 0) return '';
+    let last = true;
+    for (let j = i + 1; j < ENTRIES.length; j++) {
+      const dj = ENTRIES[j][0];
+      if (dj <= d) { last = dj < d; break; }
+    }
+    let g = '';
+    for (let k = 1; k < d; k++) g += lastAt[k] ? '    ' : '│   ';
+    g += last ? '└── ' : '├── ';
+    lastAt[d] = last;
+    return g;
+  });
+}
+
+// 從選到的項目往上找祖先，組成完整路徑
+function fullPath(i) {
+  const parts = [ENTRIES[i][1]];
+  let d = ENTRIES[i][0];
+  for (let j = i - 1; j >= 0 && d > 0; j--) {
+    if (ENTRIES[j][0] < d) { parts.unshift(ENTRIES[j][1]); d = ENTRIES[j][0]; }
+  }
+  return parts.join('');
+}
+
+function render() {
+  const lines = treeLines();
+  $('tree').innerHTML = ENTRIES.map(([d, n], i) => {
+    let cls = isDir(n) ? 'dir' : '';
+    if (d === 0) cls += ' root';
+    if (i === state.sel) cls += ' on';
+    const tag = d === 0 && ROOT_TAG[n] ? `  <span class="tag">${ROOT_TAG[n]}</span>` : '';
+    return `<button type="button" role="listitem" class="${cls}" data-i="${i}" aria-pressed="${i === state.sel}"><span class="g">${lines[i]}</span><span class="nm">${esc(n)}</span>${tag}</button>`;
+  }).join('');
+
+  const [, n, body, say, sub] = ENTRIES[state.sel];
+  $('file-name').textContent = fullPath(state.sel);
+  if (Array.isArray(body)) {
+    $('file-sub').textContent = sub || body.length + ' 行';
+    $('file-body').innerHTML = `<pre class="code">${body.map(l => l.startsWith('!') ? `<b>${esc(l.slice(1))}</b>` : esc(l)).join('\n')}</pre>`;
+  } else {
+    $('file-sub').textContent = sub || '資料夾';
+    $('file-body').innerHTML = `<p class="dir-note">${esc(body)}</p>`;
+  }
+  $('say').innerHTML = say;
+}
+
+$('tree').addEventListener('click', e => {
+  const b = e.target.closest('button[data-i]');
+  if (!b) return;
+  state.sel = Number(b.dataset.i);
+  render();
+});
+render();
+</script>
+</body>
+</html>

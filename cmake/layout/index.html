@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CMake 專案的資料夾結構</title>
+<meta name="description" content="一個「函式庫加一支命令列程式」的 C++ 專案怎麼擺目錄：include/proj/、src/、apps/、tests/、examples/、cmake/ 各放什麼，新檔案該放哪。點目錄樹裡的每個檔案，看它的完整內容。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
+<style>
+.work.layout-work { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.6fr); }
+/* IBM Plex Mono 沒有框線字元，預設會掉到 CJK 等寬字型而變成全形寬，目錄樹就對不齊；改讓框線字元掉到半形的等寬字型。 */
+.tree-font, .tree button, .file .code { font-family: "IBM Plex Mono", "DejaVu Sans Mono", Menlo, Consolas, "Noto Sans Mono CJK TC", monospace; }
+
+/* 左欄：可以點的目錄樹 */
+.tree { margin: 0; padding: 0.5rem 0.4rem; background: var(--bg); overflow-x: auto; flex: 1; }
+.tree button { display: block; width: 100%; text-align: left; border: 0; border-radius: 3px; padding: 0 0.35rem; font-size: 0.8rem; line-height: 1.7; white-space: pre; color: var(--ink); }
+.tree button:hover:not(.on) .nm { text-decoration: underline; text-underline-offset: 0.2em; }
+.tree button .g { color: var(--muted); }
+.tree button.dir .nm { font-weight: 600; }
+.tree button.on { background: var(--mark); }
+.tree button.ign .nm { color: var(--muted); }
+
+/* 右欄：檔案內容 */
+.file .code { flex: 1; border-radius: 0 0 4px 4px; font-size: 0.76rem; }
+.file .code b { font-weight: 600; }
+/* 新檔案放哪：中英混排的等寬字寬度不一，用 grid 對齊箭頭 */
+.code.rules { display: grid; grid-template-columns: repeat(3, max-content); column-gap: 1.25rem; white-space: nowrap; }
+.code.rules span:nth-child(3n+1) { color: var(--muted); }
+.file .dir-note { padding: 0.75rem; font-size: 0.9rem; flex: 1; background: var(--bg); border-radius: 0 0 4px 4px; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← CMake 實務</a>
+    <h1>CMake 專案的資料夾結構</h1>
+    <p class="lead">實務上最常見的 C++ 專案，是把核心邏輯寫成函式庫，再附一支很薄的程式呼叫它：程式拿去用，函式庫拿去測試，也可以給別人 link。這一頁講這種專案的目錄怎麼擺、每個 <code>CMakeLists.txt</code> 寫什麼，只講一種擺法<span class="sn">CMake 官方文件只規定兩件事：建置目錄要和原始碼分開，以及安裝後的目錄（GNUInstallDirs）。原始碼樹怎麼擺沒有規定，社群也沒有正式標準。<code>include/</code> 和 <code>src/</code> 的擺法和 fmt、spdlog、nlohmann/json 相同；<code>apps/</code> 這個名稱取自 An Introduction to Modern CMake〈How to structure your project〉。</span>。最後可以點開範例專案裡的每個檔案，看完整內容。</p>
+  </header>
+
+  <section class="prose">
+    <h2>一棵目錄樹</h2>
+    <p>以一個叫 <code>proj</code> 的專案為例，函式庫叫 <code>proj</code>，命令列程式叫 <code>proj-cli</code>：</p>
+    <pre class="code tree-font">proj/
+├── .gitignore
+├── CMakeLists.txt        <span class="c"># 頂層：宣告專案、定義函式庫和程式、接上 tests 和 examples</span>
+├── CMakePresets.json     <span class="c"># 選用：常用的建置參數</span>
+├── include/proj/         <span class="c"># 公開 header</span>
+├── src/                  <span class="c"># 函式庫的 .cpp 和內部 header</span>
+├── apps/                 <span class="c"># 要交付的程式（main.cpp）</span>
+├── tests/
+├── examples/
+└── cmake/                <span class="c"># 給 CMake 讀的 .cmake 檔</span></pre>
+    <ul>
+      <li><code>include/proj/</code>：使用者 <code>#include</code> 得到的 header。多包一層 <code>proj/</code>，使用者寫的是 <code>#include &lt;proj/widget.hpp&gt;</code>，不會和別的函式庫的 <code>widget.hpp</code> 撞名。安裝時整個 <code>include/</code> 原封不動複製到安裝目錄，所以裡面只放公開 header，不放 <code>CMakeLists.txt</code>。</li>
+      <li><code>src/</code>：函式庫的實作，以及只給 <code>.cpp</code> 用的內部 header。這裡只放程式碼，函式庫的 <span class="term" data-def="CMake 裡一個要建出來的東西：一個函式庫或一個執行檔。include 路徑、編譯選項、依賴都掛在 target 上。">target</span> 在頂層的 <code>CMakeLists.txt</code> 定義。</li>
+      <li><code>apps/</code>：要交付給使用者執行的程式，也就是有 <code>main()</code> 的那支。它只負責解析參數、呼叫函式庫，邏輯都在 <code>src/</code>，所以寫得很薄。和 <code>src/</code> 分開放，<code>src/</code> 就保持「全部都是函式庫的程式碼」。</li>
+      <li><code>tests/</code>、<code>examples/</code>：各有自己的 <code>CMakeLists.txt</code>，用跟外部使用者一樣的方式 link 函式庫。examples 也有 <code>main()</code>，但它是示範用法的小程式，不安裝；<code>apps/</code> 的程式才是要裝給使用者用的。</li>
+      <li><code>cmake/</code>：自己寫的 <code>.cmake</code> 函式、Find 模組、安裝用的設定檔樣板。</li>
+    </ul>
+    <p>測試和範例的目錄名稱，有的專案用單數 <code>test/</code>、<code>example/</code><span class="sn">fmt 用 <code>test/</code>，spdlog 用 <code>example/</code>，cpp-best-practices 的 cmake_template 也用 <code>test/</code>。</span>。挑一種，整個專案一致就好。</p>
+  </section>
+
+  <section class="prose">
+    <h2>新檔案放哪</h2>
+    <p>擺法定下來之後，日常會遇到的問題只剩「這個新檔案放哪」。看檔案的用途，對到下面其中一個目錄：</p>
+    <div class="code rules">
+      <span>1</span><span>使用者要 #include 它嗎？</span><span>→ include/proj/</span>
+      <span>2</span><span>是函式庫的實作，或只給 .cpp 用的 header？</span><span>→ src/</span>
+      <span>3</span><span>是要裝給使用者執行的程式？</span><span>→ apps/</span>
+      <span>4</span><span>是測試？</span><span>→ tests/</span>
+      <span>5</span><span>是示範用法的小程式？</span><span>→ examples/</span>
+      <span>6</span><span>是給 CMake 讀的檔案（.cmake、.cmake.in）？</span><span>→ cmake/</span>
+    </div>
+    <p>下面是照這個結構寫好的完整範例專案。左邊點檔案或資料夾，右邊顯示它的內容；綠色的行是這個檔案的重點，底下的說明會解釋。</p>
+  </section>
+
+  <section class="bench" aria-label="範例專案的檔案">
+    <div class="row work layout-work">
+      <div class="panel">
+        <div class="panel-head">proj/<span class="sub">灰色的不進版控</span></div>
+        <div class="tree" id="tree" role="list"></div>
+      </div>
+      <div class="panel file">
+        <div class="panel-head"><span id="file-name"></span><span class="sub" id="file-sub"></span></div>
+        <div id="file-body"></div>
+      </div>
+    </div>
+    <div class="row"><p class="say" id="say"></p></div>
+  </section>
+
+  <section class="prose">
+    <h2>CMakeLists.txt 要拆幾個</h2>
+    <p>範例有三個 <code>CMakeLists.txt</code>：頂層一個，定義函式庫和程式；<code>tests/</code> 和 <code>examples/</code> 各一個，頂層用 <code>add_subdirectory()</code> 接上。<code>src/</code> 和 <code>apps/</code> 只放程式碼，沒有自己的 <code>CMakeLists.txt</code>。</p>
+    <p>判斷標準是：一個目錄裡如果有一組「會整組開或關」的 target，就給它自己的 <code>CMakeLists.txt</code>。<code>tests/</code> 和 <code>examples/</code> 符合這個條件：測試執行檔會越來越多，之後還會引入測試框架，被別人引用時要整組不建。拆出去以後，頂層用 <code>if()</code> 包住一行 <code>add_subdirectory()</code> 就能整組關掉。函式庫本身只有一個時，寫在頂層就好，多拆一個 <code>src/CMakeLists.txt</code> 只是多一層跳轉；有多個函式庫時，才值得每個函式庫一個子目錄、各自一個 <code>CMakeLists.txt</code>。程式也一樣：只有一支時寫在頂層，有好幾支才值得在 <code>apps/</code> 底下各開一個子目錄<span class="sn">fmt 和 spdlog 把函式庫定義在頂層，測試、範例各自一個 <code>CMakeLists.txt</code>。Catch2 和 cpp-best-practices 的 cmake_template 另外有 <code>src/CMakeLists.txt</code>，後者的 <code>src/</code> 底下就有兩個函式庫各自一個子目錄。</span>。</p>
+    <p>反過來，只給自己用的小程式，沒有測試或只有一兩個，全部寫在一個 <code>CMakeLists.txt</code> 完全沒問題。代價是專案長大以後，測試、範例和開關的邏輯全擠在同一個檔案裡；到那時再把 <code>tests/</code> 拆出去，也只是搬幾行。</p>
+    <p>測試和範例的開關預設值是 <code>PROJECT_IS_TOP_LEVEL</code>（CMake 3.21 起）。<code>proj</code> 自己是頂層專案時它為真；被別的專案用 <code>add_subdirectory()</code> 或 <code>FetchContent</code> 拉進去時為假。所以你自己開發時會建測試，別人引用你時不會連你的測試一起編。</p>
+    <p>函式庫先用 <code>add_library(proj)</code> 建一個空的 target，再用一個 <code>target_sources()</code> 列出所有檔案：<code>PRIVATE</code> 底下是只有 <code>proj</code> 自己編譯要用的 <code>.cpp</code>，<code>PUBLIC</code> 底下是公開 header。也可以把 <code>.cpp</code> 直接寫進 <code>add_library(proj src/widget.cpp)</code>，效果等於 <code>PRIVATE</code>；集中在 <code>target_sources()</code> 的好處是所有檔案在同一處，哪些是內部、哪些是公開一眼就看得出來。</p>
+    <p>頂層定義函式庫的部分有兩個重點。第一是 <code>target_sources(... FILE_SET HEADERS BASE_DIRS ...)</code>（CMake 3.23 起）：它把公開 header 登記在 target 上，<code>BASE_DIRS</code> 會自動變成 include 路徑，<code>proj</code> 自己編譯時用得到，link <code>proj</code> 的 target 也拿得到，不用另外寫 <code>target_include_directories()</code>。之後講安裝時，同一份登記也決定要安裝哪些 header。第二是 <code>add_library(proj::proj ALIAS proj)</code>：測試和範例用 <code>proj::proj</code> 這個名字，跟使用者 <code>find_package(proj)</code> 之後拿到的名字一樣。名字裡有 <code>::</code> 時，CMake 一定把它當成 target，打錯字會在 configure 時就報錯，不會變成一個找不到的 linker 參數。</p>
+    <p>日常操作只有三個指令，全部在專案根目錄下打：</p>
+    <pre class="code">cmake -B build             <span class="c"># configure：產生 build/</span>
+cmake --build build        <span class="c"># 編譯</span>
+ctest --test-dir build     <span class="c"># 跑測試</span></pre>
+    <p>原始碼目錄 <code>-S</code> 沒給時就是目前所在的目錄，所以在專案根目錄下打不用加 <code>-S .</code>。只有人不在專案根目錄、例如在 CI 腳本裡從別處呼叫時，才需要寫 <code>-S 路徑</code>。</p>
+  </section>
+
+  <section class="prose">
+    <h2>常見的錯</h2>
+    <ul>
+      <li><strong>在原始碼目錄直接跑 <code>cmake .</code>。</strong><code>CMakeCache.txt</code>、<code>CMakeFiles/</code>、<code>Makefile</code> 會散在原始碼樹裡，和自己的檔案混在一起，也沒辦法一次刪乾淨。一律用 <code>-B build</code> 把產物放到 <code>build/</code>。</li>
+      <li><strong>用 <code>file(GLOB)</code> 收集 <code>.cpp</code>。</strong>新增檔案以後，CMake 不會自己重新 configure，新檔案就悄悄被漏掉。CMake 文件明講不建議這樣收集原始檔；加上 <code>CONFIGURE_DEPENDS</code> 也不保證每種 generator 都有效。新增 <code>.cpp</code> 時，把檔名寫進 <code>target_sources()</code> 的 <code>PRIVATE</code>。</li>
+      <li><strong>公開 header include 內部 header。</strong><code>include/proj/widget.hpp</code> 裡寫 <code>#include "../../src/detail/parse.hpp"</code>，在自己的專案裡編得過，安裝之後使用者那邊就找不到這個檔案。公開 header 只能 include 標準函式庫、外部依賴和 <code>include/proj/</code> 裡的 header。真的需要，就把那份 header 搬到 <code>include/proj/detail/</code>，它就變成公開的一部分。</li>
+      <li><strong>用 <code>include_directories()</code>、<code>add_definitions()</code> 這類目錄層級的指令。</strong>它們會套到這個目錄以下的所有 target，也不會傳給 link 你的人。改用 <code>target_include_directories()</code>、<code>target_compile_definitions()</code>，掛在 target 上。</li>
+      <li><strong><code>tests/</code> 沒有開關。</strong>別人用 <code>FetchContent</code> 拉你的專案時，會連你的測試和測試框架一起下載、一起編。用上面 <code>PROJECT_IS_TOP_LEVEL</code> 的預設值就能避免。</li>
+    </ul>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>公開 header 放 <code>include/proj/</code>，函式庫的其他程式碼放 <code>src/</code>，要交付的程式放 <code>apps/</code>，兩者都在頂層 <code>CMakeLists.txt</code> 定義。<code>tests/</code> 和 <code>examples/</code> 各有自己的 <code>CMakeLists.txt</code>，像外部使用者一樣 link <code>proj::proj</code>，被別人引用時整組不建。CMakeLists.txt 拆不拆，看那個目錄是不是一組會整組開關的 target。</p>
+    <p>這個結構的好處要到安裝時才完全看得到：<code>include/</code> 直接對應安裝後的 include 目錄，<code>FILE_SET</code> 決定裝哪些 header，<code>proj::proj</code> 就是使用者拿到的名字。目前這個範例還不能讓別人用 <code>find_package(proj)</code> 找到：要先 install，並產生 <code>projConfig.cmake</code>，這是系列後面 <a href="../install/">install 那一篇</a>的內容。</p>
+    <p>這一頁的範例只有一個函式庫。有多個函式庫的專案，通常每個函式庫一個子目錄，各自帶 <code>include/</code> 和 <code>src/</code>；純應用程式沒有公開 header，可以不要 <code>include/</code>。也有專案把 header 和 <code>.cpp</code> 放在同一個目錄（例如 Catch2、CMake 官方 tutorial），用 <code>FILE_SET</code> 一樣能只安裝公開的那些，差別主要是習慣。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+
+  <p class="foot">來源：CMake 文件：cmake-buildsystem(7)、<code>target_sources()</code>（File Sets）、<code>file(GLOB)</code>、<code>PROJECT_IS_TOP_LEVEL</code>、cmake-presets(7)、Mastering CMake〈Getting Started〉；Henry Schreiner，An Introduction to Modern CMake〈How to structure your project〉。</p>
+</main>
+
+<script>
+// 範例專案：每一項是 [路徑、內容、說明]。路徑結尾是 / 的是資料夾，內容是文字說明；檔案的內容是程式碼，開頭 ! 的行是重點。
+const ENTRIES = [
+  ['proj/', '專案根目錄。這一層只放整個專案共用的設定檔，程式碼一律在子目錄裡。',
+    '頂層只有 <code>CMakeLists.txt</code>、<code>CMakePresets.json</code>、<code>.gitignore</code> 這類設定檔。點其他檔案看內容。'],
+
+  ['.gitignore', [
+    '!/build/',
+    'CMakeUserPresets.json',
+  ], '所有建置產物都在 <code>build/</code>，整個目錄不進版控。<code>CMakeUserPresets.json</code> 是每個人自己的本機 preset，CMake 文件也說它不該進版控。'],
+
+  ['CMakeLists.txt', [
+    'cmake_minimum_required(VERSION 3.23)',
+    'project(proj VERSION 0.1.0 LANGUAGES CXX)',
+    '',
+    'include(cmake/Warnings.cmake)',
+    '',
+    '!option(PROJ_BUILD_TESTS    "Build proj tests"    ${PROJECT_IS_TOP_LEVEL})',
+    '!option(PROJ_BUILD_EXAMPLES "Build proj examples" ${PROJECT_IS_TOP_LEVEL})',
+    '',
+    'add_library(proj)',
+    '!add_library(proj::proj ALIAS proj)',
+    '',
+    '!target_sources(proj',
+    '!  PRIVATE',
+    '!    src/widget.cpp',
+    '!  PUBLIC',
+    '!    FILE_SET HEADERS',
+    '!    BASE_DIRS include',
+    '!    FILES include/proj/widget.hpp',
+    ')',
+    'target_compile_features(proj PUBLIC cxx_std_17)',
+    'proj_set_warnings(proj)',
+    '',
+    '!add_executable(proj-cli apps/main.cpp)',
+    '!target_link_libraries(proj-cli PRIVATE proj::proj)',
+    'proj_set_warnings(proj-cli)',
+    '',
+    'if(PROJ_BUILD_TESTS)',
+    '  enable_testing()',
+    '!  add_subdirectory(tests)',
+    'endif()',
+    'if(PROJ_BUILD_EXAMPLES)',
+    '!  add_subdirectory(examples)',
+    'endif()',
+  ], '整個專案最重要的檔案，分四段：開關、函式庫、程式、接上子目錄。兩個開關的預設值是 <code>PROJECT_IS_TOP_LEVEL</code>：自己開發時建測試和範例，被別人用 <code>add_subdirectory()</code> 或 <code>FetchContent</code> 拉進去時不建。<code>FILE_SET HEADERS</code> 把公開 header 登記在 target 上，<code>BASE_DIRS</code> 自動變成 include 路徑，<code>proj</code> 自己和 link 它的 target 都拿得到。所有檔案都列在同一個 <code>target_sources()</code>：新增 <code>.cpp</code> 加在 <code>PRIVATE</code> 底下，新增公開 header 加進 <code>FILES</code>。<code>ALIAS</code> 讓子目錄也用 <code>proj::proj</code> 這個名字，打錯字會在 configure 時就報錯。程式 <code>proj-cli</code> 只有一個檔案，直接用 <code>add_executable()</code> 寫在頂層，link 函式庫的方式和測試、範例一樣。target 名稱不能和函式庫的 <code>proj</code> 重複，所以叫 <code>proj-cli</code>。'],
+
+  ['CMakePresets.json', [
+    '{',
+    '  "version": 4,',
+    '  "configurePresets": [',
+    '    {',
+    '!      "name": "dev",',
+    '!      "binaryDir": "${sourceDir}/build/dev",',
+    '      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }',
+    '    }',
+    '  ],',
+    '  "buildPresets": [ { "name": "dev", "configurePreset": "dev" } ],',
+    '  "testPresets":  [ { "name": "dev", "configurePreset": "dev" } ]',
+    '}',
+  ], '選用。把常用的 configure 參數寫成具名的 preset，之後打 <code>cmake --preset dev</code>、<code>cmake --build --preset dev</code>、<code>ctest --preset dev</code> 就好。<code>"version": 4</code> 需要 CMake 3.23，和 <code>cmake_minimum_required</code> 一致。建置目錄仍然在 <code>build/</code> 底下，<code>.gitignore</code> 不用改。'],
+
+  ['CMakeUserPresets.json', [
+    '{',
+    '  "version": 4,',
+    '  "configurePresets": [',
+    '    {',
+    '      "name": "clang",',
+    '!      "inherits": "dev",',
+    '!      "generator": "Ninja",',
+    '      "binaryDir": "${sourceDir}/build/clang",',
+    '!      "cacheVariables": { "CMAKE_CXX_COMPILER": "clang++" }',
+    '    }',
+    '  ],',
+    '  "buildPresets": [ { "name": "clang", "configurePreset": "clang" } ],',
+    '  "testPresets":  [ { "name": "clang", "configurePreset": "clang" } ]',
+    '}',
+  ], '每個人自己的本機 preset，不進版控。CMake 讀 <code>CMakeUserPresets.json</code> 時會自動把 <code>CMakePresets.json</code> 一起讀進來，所以可以直接 <code>inherits</code> 專案的 <code>dev</code>，只寫自己要改的部分。這個例子改用 Ninja 和 clang++，建置目錄放在 <code>build/clang</code>，之後打 <code>cmake --preset clang</code>、<code>cmake --build --preset clang</code>、<code>ctest --preset clang</code>。'],
+
+  ['include/', '公開 header 的根目錄。安裝時整個 include/ 原封不動複製到安裝目錄。',
+    '因為會被整個複製出去，這裡只放公開 header，不放 <code>CMakeLists.txt</code>，也不放內部 header。'],
+
+  ['include/proj/', '多包一層專案名，讓使用者寫 #include <proj/widget.hpp>。',
+    '使用者看到的是 <code>#include &lt;proj/widget.hpp&gt;</code>。少了這一層，<code>#include &lt;widget.hpp&gt;</code> 很容易和別的函式庫撞名。'],
+
+  ['include/proj/widget.hpp', [
+    '#pragma once',
+    '#include <string>',
+    '',
+    '!namespace proj {',
+    '',
+    'class Widget {',
+    'public:',
+    '    explicit Widget(std::string name);',
+    '    std::string describe() const;',
+    '',
+    'private:',
+    '    std::string name_;',
+    '};',
+    '',
+    '}  // namespace proj',
+  ], '公開 API。它只能 include 標準函式庫、外部依賴和 <code>include/proj/</code> 裡的其他 header。如果 include 了 <code>src/</code> 裡的東西，自己的專案編得過，安裝後使用者那邊就找不到。'],
+
+  ['src/', '函式庫的實作和內部 header。這裡只放程式碼，沒有 CMakeLists.txt。',
+    '函式庫只有一個，<code>proj</code> 這個 target 直接在頂層 <code>CMakeLists.txt</code> 定義，用 <code>src/widget.cpp</code> 這樣的相對路徑列出原始檔。有多個函式庫時，才值得每個函式庫一個子目錄、各自一個 <code>CMakeLists.txt</code>。'],
+
+  ['src/widget.cpp', [
+    '!#include <proj/widget.hpp>',
+    '!#include "detail/parse.hpp"',
+    '',
+    'namespace proj {',
+    '',
+    'Widget::Widget(std::string name) : name_(detail::trim(name)) {}',
+    '',
+    'std::string Widget::describe() const {',
+    '    return "Widget(" + name_ + ")";',
+    '}',
+    '',
+    '}  // namespace proj',
+  ], '公開 header 用角括號，從 <code>BASE_DIRS</code> 設好的 include 路徑找：<code>#include &lt;proj/widget.hpp&gt;</code>，和使用者的寫法一樣。內部 header 用引號：<code>#include "detail/parse.hpp"</code>。引號形式會先從目前檔案所在的目錄找，所以 <code>src/</code> 不需要加進 include 路徑。'],
+
+  ['src/detail/', '只給 src/ 裡的 .cpp 用的 header。',
+    '不在 <code>FILE_SET</code> 裡，不會被安裝，使用者看不到。'],
+
+  ['src/detail/parse.hpp', [
+    '#pragma once',
+    '#include <string>',
+    '',
+    '!namespace proj::detail {',
+    '',
+    'inline std::string trim(const std::string& s) {',
+    '    const auto b = s.find_first_not_of(\' \');',
+    '    if (b == std::string::npos) return "";',
+    '    const auto e = s.find_last_not_of(\' \');',
+    '    return s.substr(b, e - b + 1);',
+    '}',
+    '',
+    '}  // namespace proj::detail',
+  ], '內部 header，命名空間也標成 <code>proj::detail</code>。只有 <code>src/</code> 裡的 <code>.cpp</code> 會 include 它，公開 header 不可以。它不需要在 <code>CMakeLists.txt</code> 裡設定任何東西，原因見 <code>widget.cpp</code>。'],
+
+  ['apps/', '要交付給使用者執行的程式。',
+    '只放程式碼，沒有自己的 <code>CMakeLists.txt</code>：只有一支程式，頂層一行 <code>add_executable()</code> 就夠了。有好幾支程式時，才在這裡各開子目錄。'],
+
+  ['apps/main.cpp', [
+    '!#include <proj/widget.hpp>',
+    '#include <iostream>',
+    '',
+    'int main(int argc, char* argv[]) {',
+    '    if (argc < 2) {',
+    '        std::cerr << "usage: proj-cli <name>...\\n";',
+    '        return 1;',
+    '    }',
+    '    for (int i = 1; i < argc; ++i) {',
+    '!        std::cout << proj::Widget(argv[i]).describe() << \'\\n\';',
+    '    }',
+    '}',
+  ], '程式只做兩件事：檢查參數、把每個參數交給函式庫的 <code>Widget</code>。邏輯都在函式庫裡，所以測試 link 函式庫就測得到，不必去測 <code>main()</code>。它和 <code>examples/hello.cpp</code> 一樣只 include 公開 header；差別在用途：這支要裝給使用者執行，範例不安裝。執行 <code>./build/proj-cli knob dial</code> 會印出 <code>Widget(knob)</code> 和 <code>Widget(dial)</code>。'],
+
+  ['tests/', '測試。開關 PROJ_BUILD_TESTS 預設跟著 PROJECT_IS_TOP_LEVEL。',
+    '每個測試是一個執行檔，只透過公開 header 使用函式庫。'],
+
+  ['tests/CMakeLists.txt', [
+    'add_executable(widget_test widget_test.cpp)',
+    '!target_link_libraries(widget_test PRIVATE proj::proj)',
+    '!add_test(NAME widget_test COMMAND widget_test)',
+  ], '測試執行檔 link <code>proj::proj</code>，用 <code>add_test()</code> 登記給 ctest。這裡為了簡單沒用測試框架；GoogleTest 或 Catch2 的接法留到測試那一篇。'],
+
+  ['tests/widget_test.cpp', [
+    '#include <proj/widget.hpp>',
+    '#include <cstdlib>',
+    '#include <iostream>',
+    '',
+    'int main() {',
+    '    proj::Widget w("  knob  ");',
+    '    if (w.describe() != "Widget(knob)") {',
+    '        std::cerr << "got " << w.describe() << \'\\n\';',
+    '!        return EXIT_FAILURE;',
+    '    }',
+    '!    return EXIT_SUCCESS;',
+    '}',
+  ], 'ctest 靠 exit code 判斷：回傳 0 算通過，非 0 算失敗。測試和使用者一樣只看得到公開 header，內部的 <code>trim()</code> 是透過 <code>Widget</code> 間接測到的。'],
+
+  ['examples/', '示範怎麼用這個函式庫的小程式。',
+    '和 <code>tests/</code> 一樣受開關控制，被別人引用時預設不建，也不安裝。要交付的程式放 <code>apps/</code>。'],
+
+  ['examples/CMakeLists.txt', [
+    'add_executable(hello hello.cpp)',
+    '!target_link_libraries(hello PRIVATE proj::proj)',
+  ], '範例像外部使用者一樣 link <code>proj::proj</code>。include 路徑跟著 link 進來，不用另外設定。'],
+
+  ['examples/hello.cpp', [
+    '!#include <proj/widget.hpp>',
+    '#include <iostream>',
+    '',
+    'int main() {',
+    '    std::cout << proj::Widget("hello").describe() << \'\\n\';',
+    '}',
+  ], '只 include 公開 header，寫法跟使用者的程式完全一樣。範例好不好寫，也是在檢查公開 API 好不好用。'],
+
+  ['cmake/', '給 CMake 讀的檔案：自己寫的 .cmake 函式、Find 模組、安裝用的 Config.cmake.in 樣板。',
+    '頂層用 <code>include(cmake/Warnings.cmake)</code> 直接給路徑載入。之後有自訂的 <code>FindXxx.cmake</code> 或好幾個 helper 時，可以改成把這個目錄加進 <code>CMAKE_MODULE_PATH</code>，再用 <code>include(Warnings)</code> 這種不帶路徑的寫法。'],
+
+  ['cmake/Warnings.cmake', [
+    '!function(proj_set_warnings target)',
+    '  if(MSVC)',
+    '!    target_compile_options(${target} PRIVATE /W4)',
+    '  else()',
+    '!    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)',
+    '  endif()',
+    'endfunction()',
+  ], '一個把警告選項掛到 target 上的函式。頂層的 <code>include(cmake/Warnings.cmake)</code> 載入它；定義完 <code>proj</code> 之後呼叫 <code>proj_set_warnings(proj)</code>。CMake 的函式是全域的，之後要給 <code>tests/</code> 裡的 target 加警告，在那邊直接呼叫也可以。用 <code>PRIVATE</code>：警告只套在自己的程式碼上，不會傳給 link 你的人。'],
+
+  ['build/', [
+    'build/',
+    '├── CMakeCache.txt',
+    '├── CMakeFiles/',
+    '├── CTestTestfile.cmake',
+    '!├── libproj.a',
+    '!├── proj-cli',
+    '├── tests/',
+    '│   └── widget_test',
+    '└── examples/',
+    '    └── hello',
+  ], '執行 <code>cmake -B build</code> 之後才會出現，整個目錄不進版控。裡面的結構對應原始碼樹：頂層定義的 <code>libproj.a</code> 和 <code>proj-cli</code> 在 <code>build/</code> 底下，測試和範例的執行檔在 <code>build/tests/</code>、<code>build/examples/</code>。這裡列的是 Makefile generator 的主要產物，省略了 <code>Makefile</code>、<code>cmake_install.cmake</code> 和 ctest 產生的 <code>Testing/</code>。要重來，刪掉整個 <code>build/</code> 就好。'],
+];
+
+const $ = id => document.getElementById(id);
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const isDir = p => p.endsWith('/');
+const depth = p => p === 'proj/' ? 0 : p.split('/').filter(Boolean).length;
+const name = p => p === 'proj/' ? 'proj/' : p.split('/').filter(Boolean).pop() + (isDir(p) ? '/' : '');
+const IGNORED = new Set(['CMakeUserPresets.json', 'build/']);
+const state = { sel: 'CMakeLists.txt' };
+
+// 依深度算出 ├── └── │ 的連接線
+function treeLines() {
+  const lastAt = [];
+  return ENTRIES.map(([p], i) => {
+    const d = depth(p);
+    if (d === 0) return { p, g: '' };
+    let last = true;
+    for (let j = i + 1; j < ENTRIES.length; j++) {
+      const dj = depth(ENTRIES[j][0]);
+      if (dj <= d) { last = dj < d; break; }
+    }
+    let g = '';
+    for (let k = 1; k < d; k++) g += lastAt[k] ? '    ' : '│   ';
+    g += last ? '└── ' : '├── ';
+    lastAt[d] = last;
+    return { p, g };
+  });
+}
+
+function render() {
+  $('tree').innerHTML = treeLines().map(({ p, g }) => {
+    let cls = isDir(p) ? 'dir' : '';
+    if (IGNORED.has(p)) cls += ' ign';
+    if (p === state.sel) cls += ' on';
+    return `<button type="button" role="listitem" class="${cls}" data-p="${p}" aria-pressed="${p === state.sel}"><span class="g">${g}</span><span class="nm">${esc(name(p))}</span></button>`;
+  }).join('');
+
+  const [p, body, say] = ENTRIES.find(e => e[0] === state.sel);
+  $('file-name').textContent = p === 'proj/' ? 'proj/' : 'proj/' + p;
+  if (Array.isArray(body)) {
+    $('file-sub').textContent = body.length + ' 行';
+    $('file-body').innerHTML = `<pre class="code">${body.map(l => l.startsWith('!') ? `<b>${esc(l.slice(1))}</b>` : esc(l)).join('\n')}</pre>`;
+  } else {
+    $('file-sub').textContent = '資料夾';
+    $('file-body').innerHTML = `<p class="dir-note">${esc(body)}</p>`;
+  }
+  $('say').innerHTML = say;
+}
+
+$('tree').addEventListener('click', e => {
+  const b = e.target.closest('button[data-p]');
+  if (!b) return;
+  state.sel = b.dataset.p;
+  render();
+});
+render();
+</script>
+</body>
+</html>

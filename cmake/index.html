@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CMake 實務</title>
+<meta name="description" content="寫 C++ 專案時用得到的 CMake 實務：目錄怎麼擺、怎麼安裝給別人 find_package、怎麼引入依賴、怎麼跑測試。每篇只講一種推薦做法。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js"></script>
+<style>
+/* 這一頁特有的：系列目錄。 */
+.entries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); counter-reset: n; }
+.entries li { border-bottom: 1px solid var(--line); counter-increment: n; }
+.entry { display: flex; align-items: baseline; gap: 1rem; padding: 1.1rem 0; color: inherit; text-decoration: none; }
+.entry::before { content: counter(n, decimal-leading-zero); font-family: var(--font-mono); font-size: 0.85rem; color: var(--muted); flex: 0 0 2rem; }
+.entry:focus-visible { outline-offset: 4px; }
+.entry h2 { font-size: 1.1rem; line-height: 1.35; margin: 0; }
+.entry h2 .badge { margin-left: 0.3rem; vertical-align: 0.15em; }
+a.entry:hover h2 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.2em; }
+.entry p { margin: 0.25rem 0 0; color: var(--muted); font-size: 0.95rem; }
+.entry .text { flex: 1 1 16rem; min-width: 0; }
+.entry.todo h2 { color: var(--muted); }
+</style>
+</head>
+<body>
+<main class="page index">
+  <header>
+    <a class="back" href="../">← Explorables</a>
+    <h1>CMake 實務</h1>
+    <p class="lead">寫 C++ 專案時會碰到的 CMake 問題：目錄怎麼擺、怎麼安裝給別人用、怎麼引入依賴、怎麼跑測試。每篇只講一種推薦做法，附上可以直接照抄的範例專案，不比較各派寫法。</p>
+    <p class="read-progress" data-read-progress></p>
+  </header>
+  <ul class="entries">
+    <li>
+      <a class="entry" href="layout/">
+        <div class="text">
+          <h2>專案的資料夾結構</h2>
+          <p>函式庫加一支命令列程式的專案，<code>include/proj/</code>、<code>src/</code>、<code>apps/</code>、<code>tests/</code>、<code>examples/</code>、<code>cmake/</code> 各放什麼，新檔案該放哪，<code>CMakeLists.txt</code> 什麼時候該拆、什麼時候一個就好。點開範例專案的每個檔案看完整內容。</p>
+        </div>
+      </a>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>target 與 PUBLIC、PRIVATE、INTERFACE <span class="badge outline">待寫</span></h2>
+          <p>include 路徑、編譯選項、依賴怎麼掛在 target 上，又怎麼傳給 link 它的人。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>引入第三方函式庫 <span class="badge outline">待寫</span></h2>
+          <p>先 <code>find_package()</code>，找不到再用 <code>FetchContent</code>；什麼時候才該直接 <code>add_subdirectory()</code> 別人的程式碼。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>測試與 CTest <span class="badge outline">待寫</span></h2>
+          <p>接上 GoogleTest 或 Catch2，用 <code>ctest</code> 跑、篩選、平行執行。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <a class="entry" href="install/">
+        <div class="text">
+          <h2>install 與 projConfig.cmake</h2>
+          <p><code>install(TARGETS)</code>、export set、<code>projConfig.cmake</code> 和版本檔，讓別人裝好之後一行 <code>find_package(proj)</code> 就能用。點開安裝結果裡每個 CMake 產生的檔案，看實際內容。</p>
+        </div>
+      </a>
+    </li>
+    <li>
+      <a class="entry" href="cpack/">
+        <div class="text">
+          <h2>打包成 deb：CPack</h2>
+          <p>用 CPack 把專案打包成 <code>.deb</code>，用 apt 安裝和移除；照 Debian 慣例把函式庫和程式分成 <code>libproj-dev</code>、<code>proj-tools</code> 兩個套件，依賴怎麼寫。點開打包結果，看套件裡的 control 檔和每個檔案。</p>
+        </div>
+      </a>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>CMakePresets.json <span class="badge outline">待寫</span></h2>
+          <p>把常用的建置參數寫成 preset，和團隊、CI、IDE 共用同一份設定。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>交叉編譯與 toolchain file <span class="badge outline">待寫</span></h2>
+          <p>在 x86 主機上建出 ARM64 的程式：用 toolchain file 指定交叉編譯器和 sysroot，讓 <code>find_package</code> 只找目標板的函式庫，再寫成 preset 固定下來。</p>
+        </div>
+      </div>
+    </li>
+  </ul>
+</main>
+</body>
+</html>
