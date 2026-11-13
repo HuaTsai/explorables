@@ -165,6 +165,68 @@
     return st;
   };
 
-  document.addEventListener('DOMContentLoaded', () => { themeToggle(); sidenotes(); terms(document); });
+  /* ---- 已讀紀錄：記在 localStorage，只存在這個瀏覽器 ----
+     文章頁：<div class="read-done" data-read-toggle></div>，放在結語之後，產生「標為已讀」按鈕。
+     索引頁：連到已讀頁面的 a.entry，標題旁自動加「已讀」；<p class="read-progress" data-read-progress></p> 顯示進度。 */
+  const READ_KEY = 'explorables:read';
+  const norm = p => { p = p.replace(/index\.html$/, ''); return p.endsWith('/') ? p : p + '/'; };
+  const getRead = () => { try { return new Set(JSON.parse(localStorage.getItem(READ_KEY) || '[]')); } catch (e) { return null; } };
+  const setRead = s => { try { localStorage.setItem(READ_KEY, JSON.stringify([...s])); return true; } catch (e) { return false; } };
+  function readToggle() {
+    const slots = document.querySelectorAll('[data-read-toggle]');
+    if (!slots.length || !getRead()) return;
+    const here = norm(location.pathname);
+    slots.forEach(slot => {
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'read-toggle';
+      const label = () => {
+        const done = getRead().has(here);
+        btn.classList.toggle('done', done);
+        btn.textContent = done ? '✓ 已讀' : '標為已讀';
+        btn.title = done ? '點一下取消已讀' : '讀完了就點一下';
+        btn.setAttribute('aria-pressed', String(done));
+      };
+      btn.addEventListener('click', () => {
+        const s = getRead();
+        if (!s) return;
+        s.has(here) ? s.delete(here) : s.add(here);
+        if (setRead(s)) label();
+      });
+      label();
+      slot.appendChild(btn);
+    });
+  }
+  /* 系列索引頁（有 data-read-progress）把自己的文章清單記下來，首頁才知道一個系列有哪些文章，全部讀完就標已讀。 */
+  const SERIES_KEY = 'explorables:series';
+  const getSeries = () => { try { return JSON.parse(localStorage.getItem(SERIES_KEY) || '{}'); } catch (e) { return {}; } };
+  function readMarks() {
+    const s = getRead();
+    if (!s) return;
+    const entries = [...document.querySelectorAll('a.entry')];
+    const targets = entries.map(a => norm(new URL(a.getAttribute('href'), location.href).pathname));
+    const series = getSeries();
+    if (document.querySelector('[data-read-progress]')) {
+      series[norm(location.pathname)] = targets;
+      try { localStorage.setItem(SERIES_KEY, JSON.stringify(series)); } catch (e) {}
+    }
+    let done = 0;
+    entries.forEach((a, i) => {
+      const members = series[targets[i]];
+      const read = s.has(targets[i]) || (members && members.length > 0 && members.every(m => s.has(m)));
+      if (!read) return;
+      done++;
+      const h = a.querySelector('h2, h3');
+      if (!h) return;
+      const badge = document.createElement('span');
+      badge.className = 'badge hit'; badge.textContent = '已讀';
+      h.appendChild(document.createTextNode(' '));
+      h.appendChild(badge);
+    });
+    document.querySelectorAll('[data-read-progress]').forEach(el => {
+      el.textContent = `已讀 ${done}／${entries.length} 篇`;
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', () => { themeToggle(); sidenotes(); terms(document); readToggle(); readMarks(); });
   window.site = site;
 })();

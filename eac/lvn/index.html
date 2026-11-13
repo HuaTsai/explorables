@@ -189,6 +189,8 @@ c ← x + y      命中，改寫成 c ← a   ✗  a 現在是 17</pre>
     <p>這一頁只有暫存器之間的算術，load 和 store 要考慮位址是否相同、中間有沒有別的 store，書上在後面才處理。改寫成 <code>T ← x</code> 之後如果 T 沒人用，整條可以刪掉，那是另一個 pass 的事。恆等式書上列了二十幾條，這裡只做加減乘除最常見的幾條，<code>a ÷ a = 1</code> 假設 a ≠ 0。常數摺疊照 JavaScript 的整數運算做，除法向零截斷，除以零不摺疊，真的編譯器要照目標機器的語意。naming 問題這裡只標出錯誤，沒有實作「找別的有效名字」或 SSA 改名。</p>
   </section>
 
+  <div class="read-done" data-read-toggle></div>
+
   <p class="foot">來源：Cooper &amp; Torczon, <i>Engineering a Compiler</i>, Chapter 8, Section 8.4.1（Local Value Numbering）。虛擬碼照書上的寫法；中譯本（第二版）裡是圖 8-2 和圖 8-4。</p>
 </main>
 

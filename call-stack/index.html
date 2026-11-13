@@ -195,6 +195,8 @@ i.r, i.l { font-style: normal; font-weight: 600; }
     <p>哪個暫存器放參數、哪些要保存，在<a href="../x86-registers/">暫存器地圖</a>那一頁；把同一個問題拿到 ARM 和 RISC-V 上比，在 <a href="../isa/calling-convention/">ISA 比較的呼叫慣例</a>那一篇。</p>
     <p>這一頁只走 SysV AMD64，位址是示意的，frame 大小也是為了畫圖挑的。沒有展開的還有：Win64 同樣要求 <code>call</code> 時 16 對齊，但 caller 要多留 32 bytes shadow space，參數暫存器的差異見暫存器地圖；exception unwinding 和 <code>setjmp</code>/<code>longjmp</code> 一次跳過多層 frame，靠 <code>.eh_frame</code> 表而不是 <code>rbp</code> 鏈；32 位元的 cdecl 參數全部走 stack、caller 負責清理，x86-64 已經不用；Intel 2020 年起的硬體 shadow stack（CET）把返回位址另外存一份在 CPU 保護的區域，<code>ret</code> 時比對，專門對付這頁最後一個範例。</p>
   </section>
+
+  <div class="read-done" data-read-toggle></div>
 </main>
 
 <script>

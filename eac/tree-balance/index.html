@@ -255,6 +255,8 @@ Rebuild(root, q, op)
     <p>浮點加法不滿足結合律，這個變換會改變結果，編譯器只在 fast-math 之類的旗標下對浮點做這件事。常數摺疊照 JavaScript 的整數算，真的編譯器要照目標機器的位寬和溢位語意。<code>&amp;</code>、<code>|</code>、<code>^</code> 也是可交換運算子，這裡只做 <code>+</code> 和 <code>×</code>。既沒人用又不活著的候選運算不會成為根，這一頁原樣保留在輸出裡，真的編譯器會把它刪掉。書上提醒平衡後的樹會增加同時活著的值，這一頁不計算這件事。</p>
   </section>
 
+  <div class="read-done" data-read-toggle></div>
+
   <p class="foot">來源：Cooper &amp; Torczon, <i>Engineering a Compiler</i>, Chapter 8, Section 8.4.2（Tree-Height Balancing）。虛擬碼照書上的寫法；中譯本（第二版）裡是圖 8-7 到 8-9，例子是圖 8-10 和 8-11。</p>
 </main>
 

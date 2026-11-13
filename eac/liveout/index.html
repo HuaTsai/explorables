@@ -219,6 +219,8 @@ while (changed) do
     <p>這裡的「變數」是程式裡出現過的名字這個隱含的集合，書上提到暫存器分配時會改成對一組精心切出來的 live range 算同樣的方程式。陣列、指標、程序呼叫都不在這一頁的模型裡，多個入口的 CFG 也只有講法沒有範例。</p>
   </section>
 
+  <div class="read-done" data-read-toggle></div>
+
   <p class="foot">來源：Cooper &amp; Torczon, <i>Engineering a Compiler</i>, Chapter 8, Section 8.6.1（Finding Uninitialized Variables with Live Information）。兩段虛擬碼照中譯本（第二版）圖 8-15 的寫法，範例、初始集合和每一圈的表是圖 8-16，終止的論證和未初始化變數的計算照同節正文。「每一條路徑都會讀到」那一段是 8.6 節末的復習題 1。</p>
 </main>
 

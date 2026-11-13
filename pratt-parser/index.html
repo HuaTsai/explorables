@@ -168,6 +168,8 @@ svg.tree { display: block; }
     <p>把結合力表換成一個語言真正的運算子表，再把 <code>(tok, lhs, rhs)</code> 換成<span class="term" data-def="程式的樹狀表示：每個運算子是一個節點，它的運算元是子樹。上面「解析結果」畫的就是這棵樹。">語法樹</span>節點，就是一個可用的運算式剖析器；Rust 的 <code>rustc</code> 和許多手寫剖析器的運算式部分都是這個結構。</p>
     <p>這一頁有前綴運算子和括號，但沒有後綴運算子、三元運算子 <code>a ? b : c</code> 這類 <span class="term" data-def="運算子的符號不只一個、夾在運算元之間的寫法，例如 a ? b : c 有兩個符號、a[i] 用一對括號。Pratt parser 處理得了，但要在迴圈裡多讀幾個 token。">mixfix</span> 的寫法，也沒有錯誤回復：式子有錯就直接停下來報一個位置。</p>
   </section>
+
+  <div class="read-done" data-read-toggle></div>
 </main>
 
 <script>

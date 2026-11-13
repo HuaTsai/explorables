@@ -256,6 +256,8 @@ hexdump -C frame.raw | head</pre>
     <p>這一頁只用單一 plane 的 API 舉例。V4L2 另外有 <code>_MPLANE</code> 系列，讓 NV12M 這種格式的每個 plane 放在不同的 buffer。這裡也沒有談 Bayer 的 DPCM、A-law 壓縮格式、色彩空間和量化範圍（<code>colorspace</code>、<code>quantization</code> 欄位），以及平行匯流排的同步訊號。</p>
   </section>
 
+  <div class="read-done" data-read-toggle></div>
+
   <p class="foot">來源：Linux kernel 文件 Media Subsystem 的 Image Formats（pixfmt-v4l2、pixfmt-srggb10p、pixfmt-srggb12p、pixfmt-yuv-luma、pixfmt-packed-yuv、pixfmt-yuv-planar、pixfmt-z16）與 Media Bus Formats（subdev-formats）；<code>include/media/mipi-csi2.h</code>、<code>include/uapi/linux/videodev2.h</code>、<code>include/uapi/linux/media-bus-format.h</code>；<code>drivers/media/platform/broadcom/bcm2835-unicam.c</code>、<code>drivers/media/i2c/imx219.c</code>、<code>ov9282.c</code>、<code>ov5640.c</code>、<code>drivers/media/common/uvc.c</code>。以 Linux 6.12 為準。</p>
 </main>
 

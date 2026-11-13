@@ -198,6 +198,8 @@ textarea { min-height: 12.5rem; font-size: 0.82rem; }
     <p>很多編譯器會加 entry 和 exit 兩個虛擬節點代表程序的進入和離開，這裡只有 block。節點和邊的資料結構、重複邊怎麼去重，書上這一段沒講，這一頁重複的邊只畫一條。建完圖之後把沒有入邊的 block 拿掉是另一個 pass。例外、間接呼叫、多目標的 jump table 這些控制轉移，這裡只用 <code>jump → r</code> 一種代表；算術、載入、儲存、比較都當普通指令，內容不影響建圖。</p>
   </section>
 
+  <div class="read-done" data-read-toggle></div>
+
   <p class="foot">來源：Cooper &amp; Torczon, <i>Engineering a Compiler</i>, 3rd ed., Chapter 4（Intermediate Representations）。兩段虛擬碼照書上的寫法。</p>
 </main>
 

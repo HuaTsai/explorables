@@ -246,6 +246,8 @@ MAX-HEAP-INSERT(A, key)
     <p>這一頁只做 max-heap，min-heap 是把所有比較反過來。書上 6.5 節提到實務上 heap 裡存的是物件，INCREASE-KEY 要靠 handle 找到物件現在在哪一格，這裡直接用陣列位置。MAX-HEAP-INSERT 應該檢查 heap-size 會不會超過 A.length，這裡讓陣列直接長一格。真的寫程式時陣列從 0 開始，公式變成小孩在 2i + 1 和 2i + 2、父親在 ⌊(i − 1)/2⌋。Heapsort 不是穩定排序，而且存取模式跳來跳去，對快取不友善，這是它實務上輸給 quicksort 的主要原因。</p>
   </section>
 
+  <div class="read-done" data-read-toggle></div>
+
   <p class="foot">來源：Cormen、Leiserson、Rivest、Stein，<i>Introduction to Algorithms</i>（第三版），Chapter 6。虛擬碼照書上的寫法和行號。範例裡的習題 6.1-6、6.2-1、6.3-1、6.4-1 都是書上的題目。</p>
 </main>
 

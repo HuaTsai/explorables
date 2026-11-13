@@ -198,6 +198,8 @@ i.r, i.l { font-style: normal; font-weight: 600; }
     <p>同一個介面換成 GPU hash table 就是上一節說的 L2 版本，建表 O(N)、查詢期望 O(1)；這一頁的 L1 版本留著當它的對拍基準。</p>
     <p>這裡的 keys 假設不重複，重複的 key 只會命中排序後的其中一筆，哪一筆由 <code>argsort</code> 的穩定性決定；<code>searchsorted</code> 本身的 GPU 實作和記憶體存取模式也沒有談，這一頁只看形狀和正確性。</p>
   </section>
+
+  <div class="read-done" data-read-toggle></div>
 </main>
 
 <script>

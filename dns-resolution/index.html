@@ -197,6 +197,8 @@ svg.diagram { display: block; width: 100%; min-width: 620px; height: auto; }
     <p>這個站實際上開了 Cloudflare 的 proxy（橘色雲），開了之後權威伺服器不會回 CNAME，而是直接回 Cloudflare 自己的 A 和 AAAA，這裡畫的是 DNS only（灰色雲）的情況。沙盒裡只有 <code>.dev</code> 和 <code>.io</code> 兩個頂級網域，底下各一個網域，每個網域實際上有好幾台名稱伺服器，這裡只列一台。其他簡化還有：解析器拿到 NS 紀錄後還得知道那台伺服器的 IP，這通常由同一個回應附帶的 glue 紀錄提供，這裡略過；NXDOMAIN 和空答案實際上也會被快取一段時間（負快取），這裡不會；同一個 zone 內的 CNAME 鏈，真實的權威伺服器通常在一次回應裡就附上後續紀錄，這裡每一跳都重新查詢，比較容易看清楚；新的解析器會做 QNAME minimization，問根伺服器時只問 <code>dev</code>，不透露完整名稱，這裡每次都問完整的名稱；瀏覽器和作業系統自己也有一層快取，DNSSEC 完全沒有畫。</p>
   </section>
 
+  <div class="read-done" data-read-toggle></div>
+
 </main>
 
 <script>

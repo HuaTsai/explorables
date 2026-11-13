@@ -241,6 +241,8 @@ i.r, i.l, i.k { font-style: normal; font-weight: 600; }
     <p><code>call</code> 和 <code>ret</code> 怎麼搬動 <code>rsp</code> 和 <code>rip</code>、frame 怎麼疊，在<a href="../call-stack/">函式呼叫與 stack</a> 那一頁；暫存器數量和呼叫慣例在三個 ISA 之間怎麼取捨，在 <a href="../isa/">ISA 比較</a>系列。</p>
     <p>範例只用整數和指標參數，沒有浮點、struct 傳值和可變參數的規則。地圖只畫通用、控制和向量暫存器，沒畫的還有：區段暫存器 <code>cs ds es ss fs gs</code>，64-bit 模式下前四個基底固定為 0，<code>fs</code>、<code>gs</code> 保留 base，Linux 用 <code>fs</code> 指向 thread-local storage，Windows 用 <code>gs</code> 指向 TEB；x87 的 80-bit 浮點堆疊 <code>st0–st7</code> 和跟它共用同一塊實體空間的 MMX <code>mm0–mm7</code>，<code>long double</code> 才會用到；AVX-512 的遮罩 <code>k0–k7</code>，向量指令的 per-lane 開關，<code>k0</code> 代表不遮罩；APX 的 <code>r16–r31</code>，2024 年起 Intel 新增的 16 個通用暫存器，需要 CPU 與 OS 支援，還不在 SysV 預設 ABI 內；AMX 的 <code>tmm0–tmm7</code>，每個最大 1 KB 的矩陣 tile；以及只有 kernel 能碰的控制暫存器 <code>cr0 cr2 cr3 cr4 cr8</code>、除錯暫存器 <code>dr0–dr7</code>、描述表 <code>gdtr idtr ldtr tr</code>，和用 <code>rdmsr</code>/<code>wrmsr</code> 存取的上千個 MSR（例如 <code>IA32_EFER</code>、<code>IA32_LSTAR</code>）。</p>
   </section>
+
+  <div class="read-done" data-read-toggle></div>
 </main>
 
 <script>

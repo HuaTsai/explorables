@@ -198,6 +198,8 @@ while (WorkList ≠ ∅) do
     <p>這一頁的模型把 block 當成沒有大小的點，只看邊的次數。真的機器還在乎 block 的位元組數和 cache line 對齊、分支預測器對前向和後向分支的預設猜測、跳躍能跳多遠；排好之後每個 block 末尾的分支也要重寫，fall-through 那邊的跳躍要拿掉，必要時把條件反過來。這些都不在書上這一節，也不在 workbench 裡。</p>
   </section>
 
+  <div class="read-done" data-read-toggle></div>
+
   <p class="foot">來源：Cooper &amp; Torczon, <i>Engineering a Compiler</i>, Chapter 8, Section 8.6.2（Global Code Placement）。兩段虛擬碼照中譯本（第二版）圖 8-17 和圖 8-19 的寫法，第一個範例的 CFG 和鏈集合的表是圖 8-18，第二個範例是同節末尾的「最終示例」，插樁那一段是 8.6 節末的復習題 2。</p>
 </main>
 

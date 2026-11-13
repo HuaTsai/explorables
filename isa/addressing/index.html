@@ -120,6 +120,8 @@ table.cmp { min-width: 36rem; }
       <li>RISC-V 的 <span class="term" data-def="告訴編譯器程式碼和資料會落在位址空間的哪個範圍，決定取位址時用幾條指令、用絕對還是相對 PC 的形式。">code model</span>。本頁用預設的 medlow，<code>lui</code> 給絕對位址的高 20 位元，程式必須落在 ±2 GB 內；<code>-mcmodel=medany</code> 會改用 <code>auipc</code> 相對 PC，和 AArch64 的 <code>adrp</code> 思路一樣。</li>
     </ul>
   </section>
+
+  <div class="read-done" data-read-toggle></div>
 </main>
 
 <script>
