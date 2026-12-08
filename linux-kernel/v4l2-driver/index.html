@@ -6,8 +6,8 @@
 <title>V4L2 camera driver</title>
 <meta name="description" content="一顆 sensor 接到 SoC 上，影像和設定在硬體上各走哪條路，為什麼背後是兩個互不認識的 driver：sensor subdev、bridge 的 video device、media controller 的圖。開機時兩邊怎麼靠 device tree 找到彼此，格式怎麼在每個 pad 對齊，曝光這類 control 怎麼寫進 sensor，串流時 driver 怎麼在中斷裡把 buffer 交還給 videobuf2。以 Linux v7.3 的 imx219 和 bcm2835-unicam 為例。">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
-<link rel="stylesheet" href="../../assets/site.css">
-<script src="../../assets/site.js"></script>
+<link rel="stylesheet" href="../../assets/site.css?v=60b5c58b">
+<script src="../../assets/site.js?v=a9661b66"></script>
 <style>
 /* Layout: one reading column. Step-by-step workbench: scenario presets, the stepper, then three panels: the two
    drivers' pseudocode (current lines marked), the media graph with each pad's format and the /dev nodes that exist,

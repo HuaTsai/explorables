@@ -6,8 +6,8 @@
 <title>從 /dev/video0 讀影像</title>
 <meta name="description" content="程式怎麼從 /dev/video0 拿到一張張影像：QUERYCAP、S_FMT、REQBUFS、mmap、QBUF、STREAMON、DQBUF。逐步看幾塊 buffer 在程式和 driver 之間輪轉，程式太慢時 frame 怎麼被丟掉、延遲怎麼變長，以及在 Raspberry Pi 這種 media controller 平台上每個呼叫在 kernel 裡做什麼。以 Linux v7.3 為準。">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
-<link rel="stylesheet" href="../../assets/site.css">
-<script src="../../assets/site.js"></script>
+<link rel="stylesheet" href="../../assets/site.css?v=60b5c58b">
+<script src="../../assets/site.js?v=a9661b66"></script>
 <style>
 /* Layout: one reading column. Step-by-step workbench: scenario and buffer-count presets, the stepper, then three
    panels: the capture program (current line marked), where each buffer is right now (four lanes in cycle order,
