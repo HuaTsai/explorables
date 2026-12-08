@@ -89,17 +89,23 @@
     <button type="button" data-step="prev">上一步</button>
     <button type="button" data-step="next" class="primary">下一步</button>
     <button type="button" data-step="play">播放</button>
-    <input type="range" min="0" max="0" value="0" aria-label="步驟">
+    <input type="range" min="0" max="0" value="0" aria-label="步驟" />
     <span class="count"></span>
   </div>
   ```
 
   ```js
-  const stepper = site.stepper(document.querySelector('[data-stepper]'), { onChange: k => { state.k = k; renderAll(); } });
+  const stepper = site.stepper(document.querySelector("[data-stepper]"), {
+    onChange: (k) => {
+      state.k = k;
+      renderAll();
+    },
+  });
   // 重算追蹤之後：stepper.setTotal(trace.length); stepper.set(0);
   ```
 
   播放每秒一步，按下變暫停，任何手動操作就暫停，跑到最後停下，沒有速度選擇。鍵盤左右鍵由 stepper 處理。**不要加「跑完」**（slider 拖到底就是）。只有演算法本身有明確的階段（例如 CFG 頁的 FindLeaders → BuildGraph）才允許在 `.jumps` 裡加一個「跳到第二階段」，其他一律不加。
+
 - **探索型**：改輸入、看結果，沒有步驟，就不放控制列，不要為了符合規格硬改成逐步。
 
 每一步的說明放在 workbench 最底下的 `<p class="say">`，警告用 `<span class="warn">`，補充用 `<span class="note">`。
@@ -109,9 +115,25 @@
 這一節是選用的：預設不載 KaTeX，大部分頁面不需要，不要每個 html 都加。只有一頁真的要排數學式（像資料流方程式）時才照這裡做。要用時從 cdnjs 載入，版本寫死、每個檔案都帶 SRI hash（hash 從 `https://api.cdnjs.com/libraries/KaTeX/<版本>?fields=sri` 取得，換版本要一起換）。在 `<head>` 裡緊接 site.js 之後加：
 
 ```html
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.css" integrity="sha512-aOFyMMzZF7l7ei3vOKgQiRhZnYqk9YC/uMzl4T0j5N5D3Kul+QAFU8ssENDRMAqr/lxDOjMF69dSYJ8HYqY+WQ==" crossorigin="anonymous">
-<script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.js" integrity="sha512-UPFOadao2nEorjtjl0xUTtN3w20Ja143UPEU6EyJ1mi5MB2bDtMkiWmqGDqi47xNLB5z1dy31GKJDEWhjUJFiQ==" crossorigin="anonymous"></script>
-<script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/contrib/auto-render.min.js" integrity="sha512-YJVxTjqttjsU3cSvaTRqsSl0wbRgZUNF+NGGCgto/MUbIvaLdXQzGTCQu4CvyJZbZctgflVB0PXw9LLmTWm5/w==" crossorigin="anonymous" onload="renderMathInElement(document.body)"></script>
+<link
+  rel="stylesheet"
+  href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.css"
+  integrity="sha512-aOFyMMzZF7l7ei3vOKgQiRhZnYqk9YC/uMzl4T0j5N5D3Kul+QAFU8ssENDRMAqr/lxDOjMF69dSYJ8HYqY+WQ=="
+  crossorigin="anonymous"
+/>
+<script
+  defer
+  src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.js"
+  integrity="sha512-UPFOadao2nEorjtjl0xUTtN3w20Ja143UPEU6EyJ1mi5MB2bDtMkiWmqGDqi47xNLB5z1dy31GKJDEWhjUJFiQ=="
+  crossorigin="anonymous"
+></script>
+<script
+  defer
+  src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/contrib/auto-render.min.js"
+  integrity="sha512-YJVxTjqttjsU3cSvaTRqsSl0wbRgZUNF+NGGCgto/MUbIvaLdXQzGTCQu4CvyJZbZctgflVB0PXw9LLmTWm5/w=="
+  crossorigin="anonymous"
+  onload="renderMathInElement(document.body)"
+></script>
 ```
 
 - 展示公式寫成 `<div class="eq">\[ … \]</div>`，`.eq` 的框（邊框、底色、`overflow-x: auto`）寫在該頁的 `<style>`；行內用 `\( … \)`。正文裡簡單的 v ∈ UEVar(m) 這種可以直接打 Unicode，不必進公式。
