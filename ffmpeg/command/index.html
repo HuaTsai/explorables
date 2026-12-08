@@ -1,0 +1,905 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一條 ffmpeg 命令怎麼讀</title>
+<meta name="description" content="ffmpeg 命令的骨架：資料從 demux、decode、filter、encode 到 mux 的五個階段，選項屬於它後面的那個檔案，沒寫 -map 時怎麼自動挑 stream。輸入任何一條命令，逐步看 ffmpeg 怎麼讀它。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
+<style>
+/* 說明裡的圖：五個階段的流程圖，以及「選項綁到哪個檔案」的標示。 */
+.pipe-wrap { overflow-x: auto; }
+.pipe { display: block; width: 100%; min-width: 40rem; height: auto; font-family: var(--font-mono); }
+.pipe .box { fill: var(--surface); stroke: var(--ink); stroke-width: 1.2; }
+.pipe .file { fill: var(--bg); stroke: var(--line); stroke-width: 1.2; }
+.pipe .stage { font-size: 13px; font-weight: 600; fill: var(--ink); }
+.pipe .data { font-size: 11px; fill: var(--muted); }
+.pipe .flow { fill: none; stroke: var(--muted); stroke-width: 1.4; }
+.pipe .copy { fill: none; stroke: var(--hit); stroke-width: 1.6; stroke-dasharray: 5 4; }
+.pipe .copy-label { font-size: 11px; fill: var(--hit); }
+.pipe .arrow { fill: var(--muted); }
+.pipe .arrow.c { fill: var(--hit); }
+.bind { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: flex-start; font-family: var(--font-mono); font-size: 0.85rem; padding: 0.7rem 0.8rem; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; overflow-x: auto; }
+.bind .g { display: inline-flex; flex-direction: column; gap: 0.2rem; }
+.bind .g small { font-family: var(--font-body); font-size: 0.72rem; color: var(--muted); border-top: 2px solid var(--line); padding-top: 0.1rem; }
+.bind .g.in small { border-top-color: var(--hit); color: var(--hit); }
+.bind .g.out small { border-top-color: var(--miss); color: var(--miss); }
+
+/* workbench：命令輸入、token 列、步驟、檔案與 stream 的圖、終端機輸出。 */
+.cmd { width: 100%; }
+.tokens { display: flex; flex-wrap: wrap; gap: 0.25rem 0.35rem; font-family: var(--font-mono); font-size: 0.8rem; }
+.tokens span { padding: 0 0.3rem; border-radius: 3px; border: 1px solid transparent; }
+.tokens .todo { color: var(--muted); }
+.tokens .cur { background: var(--mark); border-color: var(--ink); }
+.tokens .lbl { font-family: var(--font-body); font-size: 0.8rem; color: var(--muted); padding-left: 0; }
+.pending { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; margin-top: 0.6rem; font-size: 0.8rem; color: var(--muted); }
+.pending code { color: var(--ink); background: var(--mark); padding: 0 0.35rem; border-radius: 3px; font-size: 0.78rem; }
+
+.work.ff { grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.5fr); }
+.work.ff .pseudo .pl { white-space: pre-wrap; padding-left: calc(0.3rem + 3ch); text-indent: -3ch; }
+.graph { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 0.6rem; padding: 0.6rem; align-items: start; }
+@media (max-width: 560px) { .graph { grid-template-columns: minmax(0, 1fr); } }
+.graph .col-h { font-size: 0.75rem; color: var(--muted); font-weight: 700; margin-bottom: -0.2rem; }
+.graph .col { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+.fcard { border: 1px solid var(--line); border-radius: 4px; background: var(--bg); font-size: 0.78rem; min-width: 0; }
+.fcard.cur { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+.fcard.bad { border-color: var(--miss); box-shadow: inset 0 0 0 1px var(--miss); }
+.fcard .fh { padding: 0.3rem 0.5rem; display: flex; flex-wrap: wrap; gap: 0.2rem 0.45rem; align-items: baseline; border-bottom: 1px solid var(--line); }
+.fcard .fh b { font-size: 0.78rem; }
+.fcard .fh code { font-weight: 600; overflow-wrap: anywhere; }
+.fcard .fh .fmt { color: var(--muted); font-size: 0.7rem; font-family: var(--font-mono); }
+.fcard .opts { padding: 0.25rem 0.5rem; display: flex; flex-wrap: wrap; gap: 0.25rem; border-bottom: 1px solid var(--line); }
+.fcard .opts code { font-size: 0.72rem; padding: 0 0.3rem; border: 1px solid var(--line); border-radius: 3px; }
+.fcard .opts code.new { border-color: var(--hit); background: var(--hit-soft); }
+.fcard .opts code.dead { color: var(--muted); text-decoration: line-through; }
+.fcard ul { list-style: none; margin: 0; padding: 0.25rem 0.3rem; display: flex; flex-direction: column; gap: 0.15rem; }
+.fcard li { padding: 0.1rem 0.3rem; border-radius: 3px; border: 1px solid transparent; line-height: 1.5; overflow-wrap: anywhere; }
+.fcard li code { font-size: 0.72rem; }
+.fcard li .ty { font-weight: 700; }
+.fcard li .dim { color: var(--muted); }
+.fcard li.cand { border-color: var(--muted); border-style: dashed; }
+.fcard li.pick { border-color: var(--hit); background: var(--hit-soft); }
+.fcard li.used { color: var(--hit); }
+.fcard li.off { color: var(--muted); text-decoration: line-through; }
+.fcard li.new { border-color: var(--hit); background: var(--hit-soft); }
+.fcard li.cur { border-color: var(--ink); background: var(--mark); }
+.fcard li.err { border-color: var(--miss); background: var(--miss-soft); }
+.fcard .empty { padding: 0.3rem 0.5rem; color: var(--muted); font-size: 0.75rem; }
+.path { display: flex; flex-wrap: wrap; gap: 0.15rem 0.25rem; align-items: center; margin-top: 0.1rem; font-family: var(--font-mono); font-size: 0.68rem; }
+.path i { font-style: normal; padding: 0 0.3rem; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); }
+.path i.cp { border-color: var(--hit); color: var(--hit); }
+.path i.flt { border-color: var(--ink); }
+.path i.x { border-color: var(--miss); color: var(--miss); }
+.path b { font-weight: 400; color: var(--muted); }
+.tty { margin: 0; padding: 0.5rem 0.75rem; font-family: var(--font-mono); font-size: 0.74rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); min-height: 3.5rem; }
+.tty .w { color: var(--miss); }
+.tty .e { color: var(--miss); font-weight: 600; }
+.tty .dim { color: var(--muted); }
+.tty .new { background: var(--hit-soft); }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← FFmpeg 實務</a>
+    <h1>一條 <span class="mono">ffmpeg</span> 命令怎麼讀</h1>
+    <p class="lead">ffmpeg 的命令看起來是一長串記不住的選項，結構其實只有三條規則：資料怎麼從輸入檔流到輸出檔、每個選項屬於哪個檔案、輸出檔裡放哪幾條 stream。這三條弄懂之後，查到一個新選項就知道它該放在哪裡、會作用在哪一段。這一頁的命令和輸出都在 ffmpeg 9.1 實際跑過，Ubuntu 22.04 內建的 4.4.2 行為不同的地方另外註明。</p>
+  </header>
+
+  <section class="prose">
+    <h2>檔案裡裝了什麼</h2>
+    <p>用 <code>ffprobe</code> 看一個影片檔，會看到它分成好幾條。下面是這一頁示範用的 <code>movie.mkv</code>（實際跑出來的輸出，去掉 Metadata）：</p>
+<pre class="code">$ ffprobe -hide_banner movie.mkv
+Input #0, matroska,webm, from 'movie.mkv':
+  Duration: 00:00:04.02, start: 0.000000, bitrate: 5658 kb/s
+  Stream <b>#0:0</b>: Video: h264 (High), yuv420p(progressive), 1920x1080 [SAR 1:1 DAR 16:9], 24 fps, 24 tbr, 1k tbn (default)
+  Stream <b>#0:1</b>(eng): Audio: aac (LC), 48000 Hz, 5.1, fltp (default)
+  Stream <b>#0:2</b>(jpn): Audio: aac (LC), 48000 Hz, stereo, fltp
+  Stream <b>#0:3</b>(chi): Subtitle: subrip (srt) (default)</pre>
+    <ul>
+      <li><span class="term" data-def="一條連續的影像、聲音或字幕。一個檔案可以有好幾條，各自用自己的壓縮格式。">stream</span>：一條連續的影像、聲音或字幕。<code>movie.mkv</code> 有一條 video、兩條 audio（英語 5.1 聲道、日語 stereo）、一條 subtitle。<code>#0:2</code> 是「第 0 個輸入檔的第 2 條 stream」，兩個數字都從 0 開始。</li>
+      <li><span class="term" data-def="一條 stream 的壓縮格式，例如 h264、hevc、aac、opus。把畫面壓成資料的程式叫 encoder，解回來的叫 decoder。">codec</span>：一條 stream 的壓縮格式，例如 h264、aac、subrip。同一種 codec 可以有好幾個 encoder，例如 h264 可以用 libx264（CPU）或 h264_nvenc（NVIDIA GPU）來壓。</li>
+      <li><span class="term" data-def="檔案的外層包裝：決定各條 stream 的資料怎麼交錯存放、時間戳記怎麼記、能裝哪些 codec。ffmpeg 叫它 format，寫的一方叫 muxer，讀的一方叫 demuxer。">container</span>：檔案的外層包裝。mp4、mkv、mov、webm 都是 container，副檔名通常就代表它。上面第一行的 <code>matroska,webm</code> 就是 mkv 的 container 名稱。</li>
+      <li><span class="term" data-def="container 裡存放的一塊壓縮過的資料，通常是一張畫面或一小段聲音。帶著時間戳記，屬於某一條 stream。">packet</span> 和 <span class="term" data-def="decoder 解壓出來的資料：一張完整的畫面，或一段聲音樣本。濾鏡只能處理 frame。">frame</span>：container 裡存的是一個個壓縮過的 packet；decoder 把 packet 解成 frame，也就是一張完整的畫面或一段聲音樣本。</li>
+    </ul>
+    <p>container 和 codec 是兩件事。「mkv 轉 mp4」只換外層包裝，裡面的 h264 和 aac 可以原封不動搬過去；「轉成 H.265」才是換 codec，要把每一張畫面解開再重新壓縮。ffmpeg 裡兩件事分開指定：container 看輸出檔的副檔名，codec 用 <code>-c</code>。</p>
+  </section>
+
+  <section class="prose">
+    <h2>資料走的五個階段</h2>
+    <p>ffmpeg 對每一條輸出 stream，都走下面這條路：</p>
+    <div class="pipe-wrap">
+      <svg class="pipe" viewBox="0 0 760 150" role="img" aria-label="輸入檔經過 demux、decode、filter、encode、mux 到輸出檔；-c copy 從 demux 直接到 mux">
+        <defs>
+          <marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 0 L8 4 L0 8 z"/></marker>
+          <marker id="ahc" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow c" d="M0 0 L8 4 L0 8 z"/></marker>
+        </defs>
+        <rect class="file" x="4" y="22" width="64" height="36" rx="3"/><text class="stage" x="36" y="45" text-anchor="middle">輸入檔</text>
+        <rect class="box" x="96" y="22" width="76" height="36" rx="3"/><text class="stage" x="134" y="45" text-anchor="middle">demux</text>
+        <rect class="box" x="226" y="22" width="76" height="36" rx="3"/><text class="stage" x="264" y="45" text-anchor="middle">decode</text>
+        <rect class="box" x="356" y="22" width="76" height="36" rx="3"/><text class="stage" x="394" y="45" text-anchor="middle">filter</text>
+        <rect class="box" x="486" y="22" width="76" height="36" rx="3"/><text class="stage" x="524" y="45" text-anchor="middle">encode</text>
+        <rect class="box" x="616" y="22" width="64" height="36" rx="3"/><text class="stage" x="648" y="45" text-anchor="middle">mux</text>
+        <rect class="file" x="696" y="22" width="60" height="36" rx="3"/><text class="stage" x="726" y="45" text-anchor="middle">輸出檔</text>
+        <path class="flow" d="M68 40 H94" marker-end="url(#ah)"/>
+        <path class="flow" d="M172 40 H224" marker-end="url(#ah)"/><text class="data" x="198" y="16" text-anchor="middle">packet</text>
+        <path class="flow" d="M302 40 H354" marker-end="url(#ah)"/><text class="data" x="328" y="16" text-anchor="middle">frame</text>
+        <path class="flow" d="M432 40 H484" marker-end="url(#ah)"/><text class="data" x="458" y="16" text-anchor="middle">frame</text>
+        <path class="flow" d="M562 40 H614" marker-end="url(#ah)"/><text class="data" x="588" y="16" text-anchor="middle">packet</text>
+        <path class="flow" d="M680 40 H694" marker-end="url(#ah)"/>
+        <path class="copy" d="M184 40 V104 H604 V62" marker-end="url(#ahc)"/>
+        <text class="copy-label" x="394" y="124" text-anchor="middle">-c copy：packet 不解開，直接交給 mux</text>
+        <text class="data" x="264" y="76" text-anchor="middle">-c 選 decoder</text>
+        <text class="data" x="394" y="76" text-anchor="middle">-vf、-af</text>
+        <text class="data" x="524" y="76" text-anchor="middle">-c、-crf、-b</text>
+      </svg>
+    </div>
+    <ul>
+      <li><strong>demux</strong>：讀輸入的 container，把交錯存放的資料拆回各條 stream 的 packet。</li>
+      <li><strong>decode</strong>：把 packet 解壓成 frame。</li>
+      <li><strong>filter</strong>：處理 frame，例如縮放、裁切、改音量、燒字幕。<code>-vf</code>（video）和 <code>-af</code>（audio）指定的濾鏡在這一段執行。</li>
+      <li><strong>encode</strong>：把 frame 壓回 packet。<code>-c:v libx264</code> 選 encoder，<code>-crf 23</code>、<code>-b:a 128k</code> 這些品質參數交給 encoder。</li>
+      <li><strong>mux</strong>：把各條 stream 的 packet 交錯寫進輸出的 container。</li>
+    </ul>
+    <p>codec 設成 <code>copy</code>，叫 <span class="term" data-def="ffmpeg 文件的用語是 streamcopy：packet 從 demuxer 直接交給 muxer，不經過 decode、filter、encode。">stream copy</span>，packet 就跳過中間三段。兩條路的差別：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th><code>-c copy</code></th><th>重新編碼</th></tr></thead>
+      <tbody>
+        <tr><td class="name">速度</td><td>接近複製檔案</td><td>要解碼再壓縮，比 copy 慢很多，看 encoder 和參數</td></tr>
+        <tr><td class="name">畫質</td><td>和原檔完全一樣</td><td>有損 codec 每壓一次就掉一點</td></tr>
+        <tr><td class="name">濾鏡</td><td>不能用</td><td>可以</td></tr>
+        <tr><td class="name">輸出的 codec</td><td>和輸入一樣，而且輸出 container 要裝得下</td><td>自己選</td></tr>
+        <tr><td class="name">剪切的起點</td><td>只能從 keyframe 開始，第 2 篇細講</td><td>任何一張畫面</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>每一條 stream 各自決定走哪一條。常見的組合是 video 重新編碼、audio 直接 copy：<code>-c:v libx264 -c:a copy</code>。</p>
+  </section>
+
+  <section class="prose">
+    <h2>選項屬於後面那個檔案</h2>
+    <p>ffmpeg 文件開頭寫的用法是：</p>
+<pre class="code">ffmpeg [全域選項] {[輸入選項] -i 輸入檔}... {[輸出選項] 輸出檔}...</pre>
+    <p>ffmpeg 從左往右讀，碰到選項先記下來。碰到 <code>-i 檔名</code>，記下的選項全部給這個輸入檔；碰到一個不是選項的字，那就是輸出檔，記下的選項全部給它。給完就清空，下一個檔案重新累積。所以選項要寫在它所屬的檔案<strong>前面</strong>：</p>
+    <div class="bind" aria-label="-ss 60 和 -i in.mp4 屬於輸入 #0，-t 30 -c copy clip.mp4 屬於輸出 #0">
+      <span class="g"><code>ffmpeg</code><small>　</small></span>
+      <span class="g in"><code>-ss 60 -i in.mp4</code><small>輸入 #0 和它的選項</small></span>
+      <span class="g out"><code>-t 30 -c copy clip.mp4</code><small>輸出 #0 和它的選項</small></span>
+    </div>
+    <p>同一個選項放在不同位置，意思不一樣：</p>
+    <ul>
+      <li><code>-ss 60</code> 放在 <code>-i</code> 前面是輸入選項，叫 demuxer 直接跳到第 60 秒開始讀。放在輸出檔前面是輸出選項，ffmpeg 從頭讀，把前 60 秒的資料丟掉，結果相近，但要多讀前面那一大段。</li>
+      <li><code>-c:v</code> 放在 <code>-i</code> 前面是指定 decoder，放在輸出檔前面才是指定 encoder。寫成 <code>-c:v libx264 -i in.mp4</code> 會得到 <code>Unknown decoder 'libx264'</code>，libx264 只會壓縮，不會解壓縮。</li>
+    </ul>
+    <p>有些選項只能是其中一種，放錯位置 ffmpeg 會直接停下來：</p>
+    <ul>
+      <li>只能當輸出選項：<code>-map</code>、<code>-vf</code>、<code>-af</code>、<code>-shortest</code>、<code>-b:v</code>。放到 <code>-i</code> 前面，錯誤訊息會說 <code>cannot be applied to input url … Move this option before the file it belongs to.</code></li>
+      <li>只能當輸入選項：<code>-re</code>、<code>-stream_loop</code>、<code>-itsoffset</code>。放到輸出檔前面，訊息一樣，只是 input 換成 output。</li>
+      <li>encoder 自己的參數，例如 libx264 的 <code>-crf</code>、<code>-preset</code>：放到 <code>-i</code> 前面會變成「給 decoder 的參數」，ffmpeg 回報 <code>Codec AVOption crf (…) is not a decoding option.</code><span class="sn">4.4.2 的訊息多了檔名：<code>specified for input file #0 (in.mp4) is not a decoding option.</code>，一樣會停下來。9.1 的錯誤訊息前面常多一段像 <code>[vost#0:0/copy @ 0x…]</code> 的前綴，標出是哪一條輸出 stream 出的事。</span></li>
+    </ul>
+    <p>另外三個常見的狀況：</p>
+    <ul>
+      <li>選項寫在最後一個輸出檔<strong>後面</strong>，沒有檔案可以給。ffmpeg 只印一行 <code>Trailing option(s) found in the command: may be ignored.</code>，然後照樣跑完，結果裡沒有那些選項。</li>
+      <li>一條命令有兩個輸出檔時，第一個輸出的選項不會帶到第二個。兩個都要 <code>-c copy</code>，就寫兩次。</li>
+      <li>全域選項（<code>-y</code> 不問就覆寫、<code>-hide_banner</code> 不印版本資訊、<code>-loglevel</code>）不屬於任何檔案，放在哪裡都有效，習慣上寫在最前面。</li>
+    </ul>
+  </section>
+
+  <section class="prose">
+    <h2>輸出檔裡放哪幾條 stream</h2>
+    <p>每個輸出檔都要決定裝哪些 stream。沒寫 <code>-map</code> 時，ffmpeg 自動挑：</p>
+    <ul>
+      <li>先看輸出 container 能裝哪幾種類型，<strong>每種類型最多挑一條</strong>，而且是從全部的輸入檔裡挑。</li>
+      <li>標成 default 的 stream 優先；再來 video 挑解析度最高的，audio 挑聲道最多的，subtitle 挑第一條；都一樣時挑編號小的。<span class="sn">官方文件只寫了解析度和聲道數。ffmpeg 實際上是算分數：標成 default 的加 5,000,000 分，video 再加寬乘高，audio 再加聲道數。所以 640×360 的 default video 會贏過 1920×1080 的非 default video，3840×2160 的非 default video 又會贏回來。4.4.2 和 9.1 都實測過。</span></li>
+      <li>container 沒有預設的字幕格式，就不挑字幕，除非用 <code>-c:s</code> 指定字幕的 encoder。mp4 就是這樣：<code>ffmpeg -h muxer=mp4</code> 列出的預設 codec 只有 video 和 audio。</li>
+      <li>data stream 和附件不會被自動挑到。</li>
+    </ul>
+    <p>所以 <code>ffmpeg -i movie.mkv -c copy out.mp4</code> 不會報任何錯，但結果只有 video 和英語音軌：日語音軌輸給了聲道比較多、又標成 default 的英語，字幕則因為 mp4 沒有預設字幕格式而沒被挑。</p>
+    <p>只要寫了一個 <code>-map</code>，這個輸出檔的自動挑選就整個關掉，只放 <code>-map</code> 指定的 stream，順序就是 <code>-map</code> 的順序。<code>-map</code> 的值用 <span class="term" data-def="指定 stream 的寫法，例如 0:a:1。用在 -map 時指的是輸入的 stream，前面要寫檔案編號；接在 -c、-b 這類選項後面時指的是輸出的 stream，不寫檔案編號。">stream specifier</span> 寫：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>寫法</th><th>選到哪些輸入 stream</th></tr></thead>
+      <tbody>
+        <tr><td><code>-map 0</code></td><td>第 0 個輸入檔的全部 stream</td></tr>
+        <tr><td><code>-map 0:2</code></td><td>第 0 個輸入檔編號 2 的那一條，也就是 <code>#0:2</code></td></tr>
+        <tr><td><code>-map 0:a</code></td><td>第 0 個輸入檔的全部 audio。<code>v</code> 是 video，<code>s</code> 是 subtitle，<code>d</code> 是 data</td></tr>
+        <tr><td><code>-map 0:a:1</code></td><td>第 0 個輸入檔的 audio 裡，從 0 數起的第 1 條，也就是第二條 audio</td></tr>
+        <tr><td><code>-map 0:m:language:jpn</code></td><td>第 0 個輸入檔裡語言標成 jpn 的 stream</td></tr>
+        <tr><td><code>-map -0:s</code></td><td>前面加減號：從前面已經選到的 stream 裡拿掉第 0 個輸入檔的 subtitle</td></tr>
+        <tr><td><code>-map 0:a:1?</code></td><td>後面加問號：找不到也不報錯，直接略過</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>同一套寫法也接在每條 stream 各自設定的選項後面，例如 <code>-c:v</code>、<code>-b:a</code>、<code>-c:a:1</code>。差別是這裡指的是<strong>輸出</strong>的 stream，前面不寫檔案編號：<code>-c:a:1 copy</code> 是「這個輸出檔的第二條 audio 用 copy」。好幾個選項都符合同一條 stream 時，寫在最後的那個算數：</p>
+    <ul>
+      <li><code>-c copy -c:a aac</code>：全部 copy，只有 audio 重新壓成 aac。</li>
+      <li><code>-c:a aac -c copy</code>：後面的 <code>-c copy</code> 也符合 audio，全部都是 copy。</li>
+    </ul>
+    <p>兩種寫法 ffmpeg 都會印一行 <code>Multiple -codec/-c/… options specified for stream 1, only the last option '-codec copy' will be used.</code>，順序寫對的時候也會印。看到這行，確認引號裡那個是你要的就好。</p>
+    <p><code>-vn</code>、<code>-an</code>、<code>-sn</code> 拿掉這個輸出檔的全部 video、audio、subtitle，自動挑選和 <code>-map</code> 選到的都會被拿掉。</p>
+  </section>
+
+  <section class="prose">
+    <h2>整條命令寫成步驟</h2>
+    <p>把前面三節合起來，ffmpeg 讀一條命令的順序如下。下面的 workbench 照這份步驟走。</p>
+<pre class="code">1   由左往右讀，碰到選項先記下來，還不知道它屬於哪個檔案
+2   碰到 -i 檔名：記下的選項全給這個輸入檔，編號從 0 起；打開它，列出 stream
+3   碰到不是選項的字：它是輸出檔，記下的選項全給它；container 看副檔名或 -f
+4   全域選項（-y、-hide_banner、-loglevel）不必等檔名，直接生效
+5   最後一個輸出檔後面還有選項：警告一聲，這些選項沒有作用
+6   每個輸出檔：有 -map 就照順序放進指定的 stream，沒有就每種類型自動挑一條
+7   每條輸出 stream 找符合的 -c，最後一個算數；沒有就用 container 的預設 encoder
+8   copy：packet 原封不動搬到輸出，不能加濾鏡
+9   重新編碼：decode → 濾鏡（-vf、-af）→ encode
+10  印出 Stream mapping，開始讀輸入、處理、寫進輸出檔</pre>
+  </section>
+
+  <section class="bench" aria-label="逐步執行">
+    <div class="row presets" id="presets"><span class="lbl">常見需求</span></div>
+    <div class="row presets" id="traps"><span class="lbl">常見錯誤</span></div>
+    <div class="row">
+      <input type="text" class="cmd" id="cmd" spellcheck="false" autocomplete="off" aria-label="ffmpeg 命令">
+      <p class="hint">可以直接改這條命令。示範資料夾裡有 <code>in.mp4</code>、<code>in.mkv</code>、<code>movie.mkv</code>、<code>voice.wav</code>，其他檔名照副檔名猜它裝了什麼。</p>
+      <div class="errs" id="errs"></div>
+    </div>
+
+    <div class="row">
+      <div class="controls" data-stepper>
+        <button type="button" data-step="reset">重來</button>
+        <button type="button" data-step="prev">上一步</button>
+        <button type="button" data-step="next" class="primary">下一步</button>
+        <button type="button" data-step="play">播放</button>
+        <input type="range" min="0" max="0" value="0" aria-label="步驟">
+        <span class="count"></span>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="tokens" id="tokens"></div>
+      <div class="pending" id="pending"></div>
+    </div>
+
+    <div class="row work ff">
+      <div class="panel">
+        <div class="panel-head"><span>步驟</span><span class="sub">淡色是這條命令用不到的</span></div>
+        <pre class="pseudo" id="pseudo"></pre>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>檔案與 stream</span><span class="sub">綠色是這一步新增或選中的</span></div>
+        <div class="graph" id="graph"></div>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="panel">
+        <div class="panel-head"><span>ffmpeg 印出的訊息</span><span class="sub">只留警告、錯誤和 Stream mapping</span></div>
+        <pre class="tty" id="tty"></pre>
+      </div>
+    </div>
+
+    <div class="row"><p class="say" id="say" aria-live="polite"></p></div>
+  </section>
+
+  <section class="prose">
+    <h2>看 ffmpeg 自己印的對應表</h2>
+    <p>ffmpeg 開始處理之前會印一段 <code>Stream mapping:</code>，每條輸出 stream 一行，就是上面那套規則的結果。<code>ffmpeg -i in.mp4 -vf scale=-2:720 -c:a copy small.mp4</code> 印出的是：</p>
+<pre class="code">Stream mapping:
+  Stream #0:0 -> #0:0 (h264 (native) -> h264 (libx264))
+  Stream #0:1 -> #0:1 (copy)</pre>
+    <ul>
+      <li>箭頭左邊是輸入 stream，右邊是「第幾個輸出檔的第幾條 stream」。</li>
+      <li>括號裡是 <code>copy</code>，或是「輸入 codec（decoder）-&gt; 輸出 codec（encoder）」。<code>native</code> 表示 ffmpeg 自己實作的 decoder 或 encoder，<code>libx264</code> 是外部函式庫。</li>
+      <li>濾鏡不會出現在這裡。有 <code>-vf</code> 的那條一定是重新編碼，不會是 copy。</li>
+    </ul>
+    <p>結果不如預期時，先看這一段：少了哪條 stream、哪條被重新編碼了、encoder 是不是你指定的那個。要跑很久的轉檔，可以先加 <code>-t 10</code> 只做前 10 秒，對應表和結果都對了再拿掉。這段在 4.4.2 和 9.1 的格式完全一樣，這一頁所有範例的對應表兩個版本也都相同。</p>
+  </section>
+
+  <section class="prose">
+    <h2>自己查參數</h2>
+    <p>規則以外的東西，多半是「這個 encoder 有哪些參數」「這個濾鏡怎麼寫」，ffmpeg 自己就查得到：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>想知道</th><th>命令</th></tr></thead>
+      <tbody>
+        <tr><td>檔案裡有哪些 stream</td><td><code>ffprobe -hide_banner in.mp4</code></td></tr>
+        <tr><td>只列 stream 的幾個欄位</td><td><code>ffprobe -v error -show_entries stream=index,codec_type,codec_name,channels -of compact in.mp4</code></td></tr>
+        <tr><td>某個 container 的預設 codec</td><td><code>ffmpeg -h muxer=mp4</code></td></tr>
+        <tr><td>有哪些 encoder、濾鏡</td><td><code>ffmpeg -encoders</code>、<code>ffmpeg -filters</code>，再接 <code>grep</code></td></tr>
+        <tr><td>某個 encoder 的參數</td><td><code>ffmpeg -h encoder=libx264</code></td></tr>
+        <tr><td>某個濾鏡的參數</td><td><code>ffmpeg -h filter=scale</code></td></tr>
+        <tr><td>完整文件</td><td><code>man ffmpeg-all</code>，或 ffmpeg.org 的 Documentation</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p><code>-h encoder=libx264</code> 的輸出（9.1，節錄）：</p>
+<pre class="code">libx264 AVOptions:
+  -preset            &lt;string&gt;     <b>E..V.......</b> Set the encoding preset (cf. x264 --fullhelp) (default "medium")
+  -tune              &lt;string&gt;     E..V....... Tune the encoding params (cf. x264 --fullhelp)
+  -crf               &lt;float&gt;      E..V.....T. Select the quality for constant quality mode (from -1 to FLT_MAX) (default -1)</pre>
+    <p>每一行是一個可以直接寫在命令裡的選項，例如 <code>-preset slow -crf 20</code>。中間那串旗標告訴你它能放在哪裡：第一格 <code>E</code> 是 encoding，只能給 encoder，也就是只能當輸出選項；<code>D</code> 是 decoding；第四格 <code>V</code> 是 video、<code>A</code> 是 audio。上一節說 <code>-crf</code> 不能放在 <code>-i</code> 前面，看旗標就知道。</p>
+    <p>濾鏡的參數格式不同，寫在濾鏡名稱後面，用等號接第一個值、冒號分隔：</p>
+<pre class="code">$ ffmpeg -hide_banner -h filter=scale
+scale AVOptions:
+   w                 &lt;string&gt;     ..FV.....T. Output video width
+   h                 &lt;string&gt;     ..FV.....T. Output video height</pre>
+    <p>寫成 <code>-vf scale=w=1280:h=-2</code>，或照參數的順序省略名稱寫成 <code>scale=1280:-2</code>。<code>F</code> 表示這是濾鏡的參數。<code>-2</code> 的意思是「照比例算，而且取偶數」，第 4 篇講濾鏡時再細講。</p>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>ffmpeg 對每一條輸出 stream 都走 demux、decode、filter、encode、mux 五段，<code>-c copy</code> 跳過中間三段，所以快、不失真，但不能加濾鏡。選項屬於它後面的那個檔案，寫在最後一個輸出檔後面就沒有作用。沒寫 <code>-map</code> 時每種類型自動挑一條，寫了就只有你指定的。對結果有疑問時，先看 ffmpeg 印出的 Stream mapping。</p>
+    <p>下一篇講剪片段：<code>-ss</code> 放在 <code>-i</code> 前後的差別，以及 copy 為什麼常常切不準。這一頁只用了 <code>-vf</code>、<code>-af</code> 這種一條 stream 進、一條出的濾鏡；多個輸入合成一個畫面要用 <code>-filter_complex</code>，它的輸出也要靠 <code>-map</code> 接到輸出檔，留到第 4 篇。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+
+  <p class="foot">來源：FFmpeg 官方文件 ffmpeg(1) 的 Synopsis、Detailed description、Stream selection、Stream specifiers、Main options 各節；ffmpeg 9.1 和 4.4.2 的 <code>-h muxer=…</code>、<code>-h encoder=libx264</code>、<code>-h filter=scale</code> 輸出。</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// ==== sim start ====
+// 模擬 ffmpeg 9.1 讀命令、挑 stream、決定 codec 的規則。訊息字串照 9.1 的實際輸出。
+const RULES = [
+  '由左往右讀，碰到選項先記下來，還不知道它屬於哪個檔案',
+  '碰到 -i 檔名：記下的選項全給這個輸入檔，編號從 0 起；打開它，列出 stream',
+  '碰到不是選項的字：它是輸出檔，記下的選項全給它；container 看副檔名或 -f',
+  '全域選項（-y、-hide_banner、-loglevel）不必等檔名，直接生效',
+  '最後一個輸出檔後面還有選項：警告一聲，這些選項沒有作用',
+  '每個輸出檔：有 -map 就照順序放進指定的 stream，沒有就每種類型自動挑一條',
+  '每條輸出 stream 找符合的 -c，最後一個算數；沒有就用 container 的預設 encoder',
+  'copy：packet 原封不動搬到輸出，不能加濾鏡',
+  '重新編碼：decode → 濾鏡（-vf、-af）→ encode',
+  '印出 Stream mapping，開始讀輸入、處理、寫進輸出檔',
+];
+
+const V = (codec, w, h, fps, def = true) => ({ t: 'v', codec, w, h, def, info: `${w}x${h}${fps ? `, ${fps} fps` : ''}` });
+const A = (codec, ch, def = true, lang) => ({ t: 'a', codec, ch, def, lang, info: `48000 Hz, ${({ 1: 'mono', 2: 'stereo', 6: '5.1' })[ch]}` });
+const SUB = (codec, def = true, lang) => ({ t: 's', codec, def, lang, info: '' });
+const DEMO = {
+  'in.mp4': { fmt: 'mov,mp4,m4a,3gp,3g2,mj2', streams: [V('h264', 1920, 1080, 30), A('aac', 2)] },
+  'in.mkv': { fmt: 'matroska,webm', streams: [V('h264', 1920, 1080, 30), A('aac', 2)] },
+  'movie.mkv': { fmt: 'matroska,webm', streams: [V('h264', 1920, 1080, 24), A('aac', 6, true, 'eng'), A('aac', 2, false, 'jpn'), SUB('subrip', true, 'chi')] },
+  'voice.wav': { fmt: 'wav', streams: [A('pcm_s16le', 1, false)] },
+};
+// 不在示範資料夾裡的輸入檔：照副檔名猜。
+const GUESS = {
+  mp4: () => [V('h264', 1920, 1080), A('aac', 2)], mov: () => [V('h264', 1920, 1080), A('aac', 2)],
+  mkv: () => [V('h264', 1920, 1080), A('aac', 2)], m4v: () => [V('h264', 1920, 1080), A('aac', 2)],
+  ts: () => [V('h264', 1920, 1080), A('aac', 2)], webm: () => [V('vp9', 1920, 1080), A('opus', 2)],
+  avi: () => [V('mpeg4', 1280, 720), A('mp3', 2)],
+  m4a: () => [A('aac', 2)], aac: () => [A('aac', 2)], mp3: () => [A('mp3', 2)], wav: () => [A('pcm_s16le', 2)],
+  flac: () => [A('flac', 2)], opus: () => [A('opus', 2)], ogg: () => [A('vorbis', 2)],
+  png: () => [V('png', 1920, 1080)], jpg: () => [V('mjpeg', 1920, 1080)], jpeg: () => [V('mjpeg', 1920, 1080)],
+  srt: () => [SUB('subrip', false)], ass: () => [SUB('ass', false)], vtt: () => [SUB('webvtt', false)],
+};
+const IN_FMT = { mp4: 'mov,mp4,m4a,3gp,3g2,mj2', mov: 'mov,mp4,m4a,3gp,3g2,mj2', m4v: 'mov,mp4,m4a,3gp,3g2,mj2', m4a: 'mov,mp4,m4a,3gp,3g2,mj2', mkv: 'matroska,webm', webm: 'matroska,webm', ts: 'mpegts', avi: 'avi', aac: 'aac', mp3: 'mp3', wav: 'wav', flac: 'flac', opus: 'ogg', ogg: 'ogg', png: 'png_pipe', jpg: 'jpeg_pipe', jpeg: 'jpeg_pipe', srt: 'srt', ass: 'ass', vtt: 'webvtt' };
+
+// decoder 在 Stream mapping 裡的寫法
+const DEC = { h264: 'h264 (native)', hevc: 'hevc (native)', vp9: 'vp9 (native)', mpeg4: 'mpeg4 (native)', png: 'png (native)', mjpeg: 'mjpeg (native)', aac: 'aac (native)', mp3: 'mp3 (mp3float)', opus: 'opus (native)', vorbis: 'vorbis (native)', flac: 'flac (native)', pcm_s16le: 'pcm_s16le (native)', subrip: 'subrip (srt)', ass: 'ass (ssa)', webvtt: 'webvtt (native)' };
+const DECODERS = new Set([...Object.keys(DEC), 'h264_cuvid', 'hevc_cuvid', 'libdav1d', 'av1', 'libvpx-vp9', 'libopus', 'srt']);
+
+// encoder：類型、輸出的 codec、在 Stream mapping 括號裡的名字
+const ENC = {
+  libx264: ['v', 'h264', 'libx264'], libx265: ['v', 'hevc', 'libx265'], 'libvpx-vp9': ['v', 'vp9', 'libvpx-vp9'], libvpx: ['v', 'vp8', 'libvpx'],
+  'libaom-av1': ['v', 'av1', 'libaom-av1'], libsvtav1: ['v', 'av1', 'libsvtav1'], h264_nvenc: ['v', 'h264', 'h264_nvenc'], hevc_nvenc: ['v', 'hevc', 'hevc_nvenc'],
+  h264_vaapi: ['v', 'h264', 'h264_vaapi'], h264_qsv: ['v', 'h264', 'h264_qsv'], mpeg4: ['v', 'mpeg4', 'native'], mpeg2video: ['v', 'mpeg2video', 'native'],
+  png: ['v', 'png', 'native'], mjpeg: ['v', 'mjpeg', 'native'], gif: ['v', 'gif', 'native'], prores_ks: ['v', 'prores', 'prores_ks'],
+  aac: ['a', 'aac', 'native'], libfdk_aac: ['a', 'aac', 'libfdk_aac'], libmp3lame: ['a', 'mp3', 'libmp3lame'], libopus: ['a', 'opus', 'libopus'],
+  libvorbis: ['a', 'vorbis', 'libvorbis'], flac: ['a', 'flac', 'native'], alac: ['a', 'alac', 'native'], ac3: ['a', 'ac3', 'native'], mp2: ['a', 'mp2', 'native'],
+  pcm_s16le: ['a', 'pcm_s16le', 'native'], pcm_s24le: ['a', 'pcm_s24le', 'native'],
+  mov_text: ['s', 'mov_text', 'native'], srt: ['s', 'subrip', 'srt'], subrip: ['s', 'subrip', 'srt'], ass: ['s', 'ass', 'ssa'], webvtt: ['s', 'webvtt', 'native'], dvbsub: ['s', 'dvb_subtitle', 'dvbsub'],
+};
+const ENC_ALIAS = { h264: 'libx264', hevc: 'libx265', mp3: 'libmp3lame' };
+const SUB_KIND = { subrip: 'text', ass: 'text', webvtt: 'text', mov_text: 'text', dvb_subtitle: 'image' };
+
+// 輸出 container：預設 encoder、能裝的 codec（null 表示幾乎都能裝）、裝不下時的訊息
+const MOVTAG = (c, n) => `Could not find tag for codec ${c} in stream #${n}, codec not currently supported in container`;
+const MUX = {
+  mp4: { name: 'mp4', v: 'libx264', a: 'aac', s: null, ok: { v: ['h264', 'hevc', 'av1', 'vp9', 'mpeg4', 'mjpeg', 'png'], a: ['aac', 'mp3', 'opus', 'flac', 'ac3', 'alac', 'pcm_s16le', 'pcm_s24le'], s: ['mov_text'] }, err: MOVTAG },
+  mov: { name: 'mov', v: 'libx264', a: 'aac', s: null, ok: { v: ['h264', 'hevc', 'av1', 'vp9', 'mpeg4', 'mjpeg', 'png', 'prores'], a: ['aac', 'mp3', 'opus', 'flac', 'ac3', 'alac', 'pcm_s16le', 'pcm_s24le'], s: ['mov_text'] }, err: MOVTAG },
+  m4a: { name: 'ipod', v: 'libx264', a: 'aac', s: null, ok: { v: ['h264'], a: ['aac', 'alac'], s: ['mov_text'] }, err: MOVTAG },
+  mkv: { name: 'matroska', v: 'libx264', a: 'libvorbis', s: 'ass', ok: null },
+  webm: { name: 'webm', v: 'libvpx-vp9', a: 'libopus', s: 'webvtt', ok: { v: ['vp8', 'vp9', 'av1'], a: ['vorbis', 'opus'], s: ['webvtt'] }, err: () => 'Only VP8 or VP9 or AV1 video and Vorbis or Opus audio and WebVTT subtitles are supported for WebM.' },
+  mp3: { name: 'mp3', v: 'apic', a: 'libmp3lame', s: null, ok: { v: ['png', 'mjpeg'], a: ['mp3'], s: [] }, err: () => 'Invalid audio stream. Exactly one MP3 audio stream is required.' },
+  wav: { name: 'wav', v: null, a: 'pcm_s16le', s: null, ok: { v: [], a: ['pcm_s16le', 'pcm_s24le', 'mp3'], s: [] } },
+  ts: { name: 'mpegts', v: 'mpeg2video', a: 'mp2', s: 'dvbsub', ok: { v: ['h264', 'hevc', 'mpeg2video', 'mpeg4'], a: ['aac', 'mp2', 'mp3', 'ac3', 'opus'], s: ['dvb_subtitle'] } },
+  avi: { name: 'avi', v: 'mpeg4', a: 'libmp3lame', s: null, ok: null },
+  aac: { name: 'adts', v: null, a: 'aac', s: null, ok: { v: [], a: ['aac'], s: [] } },
+  opus: { name: 'opus', v: null, a: 'libopus', s: null, ok: { v: [], a: ['opus'], s: [] } },
+  srt: { name: 'srt', v: null, a: null, s: 'srt', ok: { v: [], a: [], s: ['subrip'] } },
+  ass: { name: 'ass', v: null, a: null, s: 'ass', ok: { v: [], a: [], s: ['ass'] } },
+  gif: { name: 'gif', v: 'gif', a: null, s: null, ok: { v: ['gif'], a: [], s: [] } },
+};
+const FMT_ALIAS = { matroska: 'mkv', mp4: 'mp4', mov: 'mov', ipod: 'm4a', webm: 'webm', mp3: 'mp3', wav: 'wav', mpegts: 'ts', avi: 'avi', adts: 'aac', opus: 'opus', srt: 'srt', ass: 'ass', gif: 'gif' };
+
+// 選項：k 是種類（g 全域、in 只能當輸入、out 只能當輸出、enc encoder 參數、mux muxer 參數、io 兩邊都可以），arg 表示後面要接一個值。
+const OPT = {
+  y: { k: 'g' }, n: { k: 'g' }, hide_banner: { k: 'g' }, nostdin: { k: 'g' }, stats: { k: 'g' }, nostats: { k: 'g' },
+  loglevel: { k: 'g', arg: 1 }, v: { k: 'g', arg: 1 },
+  re: { k: 'in', d: 'read input at native frame rate; equivalent to -readrate 1' }, stream_loop: { k: 'in', arg: 1, d: 'set number of times input stream shall be looped' },
+  itsoffset: { k: 'in', arg: 1, d: 'set the input ts offset' }, readrate: { k: 'in', arg: 1, d: 'read input at specified rate' },
+  map: { k: 'out', arg: 1, d: 'set input stream mapping' }, filter: { k: 'out', arg: 1 }, shortest: { k: 'out', d: 'finish encoding within shortest input' },
+  b: { k: 'out', arg: 1, d: 'video bitrate (please use -b:v)' }, frames: { k: 'out', arg: 1 }, vframes: { k: 'out', arg: 1, d: 'set the number of video frames to output' },
+  aframes: { k: 'out', arg: 1, d: 'set the number of audio frames to output' }, metadata: { k: 'out', arg: 1 }, q: { k: 'out', arg: 1 }, qscale: { k: 'out', arg: 1, d: 'use fixed quality scale (VBR)' },
+  crf: { k: 'enc', arg: 1, d: 'Select the quality for constant quality mode' }, preset: { k: 'enc', arg: 1 }, tune: { k: 'enc', arg: 1 }, profile: { k: 'enc', arg: 1 },
+  'x264-params': { k: 'enc', arg: 1 }, 'x265-params': { k: 'enc', arg: 1 }, g: { k: 'enc', arg: 1 }, maxrate: { k: 'enc', arg: 1 }, bufsize: { k: 'enc', arg: 1 },
+  movflags: { k: 'mux', arg: 1 },
+  c: { k: 'io', arg: 1 }, ss: { k: 'io', arg: 1 }, t: { k: 'io', arg: 1 }, to: { k: 'io', arg: 1 }, f: { k: 'io', arg: 1 },
+  r: { k: 'io', arg: 1 }, s: { k: 'io', arg: 1 }, ac: { k: 'io', arg: 1 }, ar: { k: 'io', arg: 1 }, pix_fmt: { k: 'io', arg: 1 },
+  vn: { k: 'io' }, an: { k: 'io' }, sn: { k: 'io' }, dn: { k: 'io' },
+};
+const ALIAS = { codec: ['c', ''], vcodec: ['c', 'v'], acodec: ['c', 'a'], scodec: ['c', 's'], vf: ['filter', 'v'], af: ['filter', 'a'] };
+const ALIAS_D = { vf: 'alias for -filter:v (apply filters to video streams)', af: 'alias for -filter:a (apply filters to audio streams)' };
+const UNSUPPORTED = { filter_complex: '-filter_complex 是多輸入、多輸出的濾鏡圖，第 4 篇再講，這裡不模擬。', lavfi: '-lavfi 就是 -filter_complex，第 4 篇再講，這裡不模擬。' };
+
+const TYPE = { v: 'video', a: 'audio', s: 'subtitle', d: 'data' };
+const MEANING = {
+  ss: (v, io) => io === 'in' ? `從輸入的第 ${v} 秒開始讀` : `把第 ${v} 秒之前的輸出丟掉`,
+  t: (v) => `只要 ${v} 秒長`, to: (v) => `到第 ${v} 秒為止`,
+  crf: () => '給 encoder 的品質參數', preset: () => '給 encoder 的速度和壓縮率取捨', b: () => '給 encoder 的目標 bitrate',
+  shortest: () => '最短的那條 stream 結束時，整個輸出就結束', map: () => '指定要放進這個輸出檔的輸入 stream',
+  vn: () => '不要 video', an: () => '不要 audio', sn: () => '不要 subtitle', f: () => '指定 container，不看副檔名',
+};
+
+function tokenize(src) {
+  const out = []; let cur = '', has = false, q = null;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (q) { if (c === q) q = null; else cur += c; continue; }
+    if (c === '"' || c === "'") { q = c; has = true; continue; }
+    if (c === '\\' && src[i + 1] === '\n') { i++; continue; }
+    if (c === '\\' && i + 1 < src.length) { cur += src[++i]; has = true; continue; }
+    if (/\s/.test(c)) { if (has || cur) out.push(cur); cur = ''; has = false; continue; }
+    cur += c; has = true;
+  }
+  if (q) return { err: '引號沒有成對。' };
+  if (has || cur) out.push(cur);
+  if (out[0] === '$') out.shift();
+  if (out[0] && /(^|\/)ffmpeg$/.test(out[0])) out.shift();
+  return { toks: out };
+}
+
+function parseOpt(tok) {
+  // '-c:v:1' → { base: 'c', spec: 'v:1', name: 'c:v:1' }
+  const name = tok.slice(1), i = name.indexOf(':');
+  let base = i < 0 ? name : name.slice(0, i), spec = i < 0 ? '' : name.slice(i + 1);
+  if (ALIAS[base]) { spec = ALIAS[base][1] + (spec && ALIAS[base][1] ? ':' + spec : spec); base = ALIAS[base][0]; }
+  return { base, spec, name, raw: base === 'filter' && ALIAS_D[name] ? name : name };
+}
+
+const ext = f => { const m = /\.([A-Za-z0-9]+)$/.exec(f); return m ? m[1].toLowerCase() : ''; };
+
+// 輸出 stream 的 specifier 比對：'' 全部、'v' 類型、'v:1' 該類型第 1 條、'1' 編號 1
+function matchOut(spec, ost, idx, typeIdx) {
+  if (spec === '') return true;
+  const p = spec.split(':');
+  if (/^\d+$/.test(p[0])) return +p[0] === idx;
+  if (!TYPE[p[0]] || p[0] !== ost.t) return false;
+  return p.length === 1 || +p[1] === typeIdx;
+}
+// 輸入 stream 的 specifier（-map 用，不含檔案編號）
+function matchIn(spec, st, idx, typeIdx) {
+  if (spec === '') return true;
+  const p = spec.split(':');
+  if (p[0] === 'm') return p[1] === 'language' && st.lang === p[2];
+  if (/^\d+$/.test(p[0])) return p.length === 1 && +p[0] === idx;
+  if (!TYPE[p[0]] || p[0] !== st.t) return false;
+  if (p.length === 1) return true;
+  if (p[1] === 'm') return p[2] === 'language' && st.lang === p[3];
+  return /^\d+$/.test(p[1]) && +p[1] === typeIdx;
+}
+
+function simulate(src) {
+  const tk = tokenize(src.trim());
+  if (tk.err) return { err: tk.err };
+  const toks = tk.toks;
+  if (!toks.length) return { err: '輸入一條 ffmpeg 命令。' };
+
+  const M = { inputs: [], outputs: [], pending: [], globals: [], tty: [] };
+  const steps = [];
+  const snap = (rule, say, extra = {}) => steps.push({ rule, say, M: JSON.parse(JSON.stringify(M)), ...extra });
+  const tty = (text, cls = '') => M.tty.push({ text, cls });
+  const fail = (rule, say, lines, extra) => { lines.forEach(l => tty(l, 'e')); snap(rule, `<span class="warn">${say}</span>`, { ...extra, bad: true }); return { steps, toks }; };
+  const clearNew = () => {
+    M.inputs.forEach(f => { f.opts.forEach(o => o.new = false); f.streams.forEach(s => { if (s.cls !== 'off') s.cls = s.used ? 'used' : ''; }); });
+    M.outputs.forEach(f => { f.opts.forEach(o => o.new = false); f.streams.forEach(s => { if (s.cls === 'new' || s.cls === 'cur') s.cls = ''; }); });
+    M.tty.forEach(l => l.cls = l.cls.replace(/\s*\bnew\b/, ''));
+  };
+
+  // ---- 1. 由左往右讀 ----
+  let i = 0;
+  while (i < toks.length) {
+    clearNew();
+    const t = toks[i];
+    const range = [i, i + 1];
+    if (t.startsWith('-') && t.length > 1 && t !== '-') {
+      if (t === '-i') {
+        const file = toks[i + 1];
+        if (file === undefined) return fail(1, '<code>-i</code> 後面少了檔名。', ['Option i (input file) requires an argument.'], { range });
+        const opts = M.pending.splice(0);
+        const idx = M.inputs.length;
+        // 檢查記下的選項能不能給輸入檔
+        for (const o of opts) {
+          const p = parseOpt(o.tok);
+          const def = OPT[p.base];
+          if (!def) continue;
+          if (def.k === 'out') {
+            const d = ALIAS_D[p.name] || def.d || '…';
+            return fail(1, `<code>${esc(o.tok)}</code> 只能當輸出選項，卻排在 <code>-i ${esc(file)}</code> 前面，被當成這個輸入檔的選項。ffmpeg 打開輸入檔時就停下來。把它移到輸出檔名前面。`,
+              [`Option ${p.name} (${d}) cannot be applied to input url ${file} -- you are trying to apply an input option to an output file or vice versa. Move this option before the file it belongs to.`, `Error parsing options for input file ${file}.`, 'Error opening input files: Invalid argument'], { range: [i, i + 2] });
+          }
+          if (def.k === 'enc') {
+            return fail(1, `<code>${esc(o.tok)}</code> 是 encoder 的參數，排在 <code>-i</code> 前面就變成給 decoder 的參數，decoder 沒有這個參數。把它移到輸出檔名前面。`,
+              [`Codec AVOption ${p.base} (${def.d || '…'}) is not a decoding option.`, `Error opening input file ${file}.`, 'Error opening input files: Invalid argument'], { range: [i, i + 2] });
+          }
+          if (def.k === 'mux') {
+            return fail(1, `<code>${esc(o.tok)}</code> 是輸出 container 的參數，排在 <code>-i</code> 前面時，讀輸入檔的 demuxer 找不到這個參數。`,
+              [`Option ${p.base} not found.`, `Error opening input file ${file}.`, 'Error opening input files: Option not found'], { range: [i, i + 2] });
+          }
+          if (p.base === 'c' && !DECODERS.has(o.val)) {
+            return fail(1, `<code>${esc(o.tok)} ${esc(o.val)}</code> 排在 <code>-i</code> 前面，意思是「用 ${esc(o.val)} 這個 decoder 讀這個檔案」。${o.val === 'copy' ? 'copy 不是 decoder' : esc(o.val) + ' 不是 decoder'}，ffmpeg 找不到就停下來。要指定輸出的 codec，寫在輸出檔名前面。`,
+              [`Unknown decoder '${o.val}'`, `Error opening input file ${file}.`, 'Error opening input files: Decoder not found'], { range: [i, i + 2] });
+          }
+        }
+        const unsupported = /^[a-z]+:\/\//i.test(file) || file.startsWith('/dev/') || file === '-' || file.startsWith('pipe:') || /%\d*d/.test(file) || opts.some(o => o.tok === '-f');
+        if (unsupported) return fail(1, `這一頁只模擬一般檔案。網址、裝置、pipe、<code>-f</code> 指定格式的輸入和圖片序列，之後的篇再講。`, [], { range: [i, i + 2] });
+        const e = ext(file);
+        let streams, guessed = false, fmt;
+        if (DEMO[file]) { streams = DEMO[file].streams.map(s => ({ ...s })); fmt = DEMO[file].fmt; }
+        else if (GUESS[e]) { streams = GUESS[e](); guessed = true; fmt = IN_FMT[e]; }
+        else return fail(1, `<code>${esc(file)}</code> 不在示範資料夾裡，也猜不出它裝了什麼。換成有副檔名的檔名試試。`, [], { range: [i, i + 2] });
+        const ins = { name: file, fmt, guessed, opts: opts.map(o => ({ text: o.tok + (o.val !== undefined ? ' ' + o.val : ''), new: true, p: parseOpt(o.tok), val: o.val })), streams: streams.map(s => ({ ...s, cls: '' })) };
+        // 輸入端的 -vn、-an、-sn：這個檔案的那類 stream 不參加挑選
+        for (const o of ins.opts) if (['vn', 'an', 'sn', 'dn'].includes(o.p.base)) ins.streams.forEach(s => { if (s.t === o.p.base[0]) s.cls = 'off'; });
+        M.inputs.push(ins);
+        const parts = streams.map((s, j) => `<code>#${idx}:${j}</code> ${TYPE[s.t]}`).join('、');
+        const optSay = opts.length ? `記下的 ${opts.map(o => `<code>${esc(o.tok)}${o.val !== undefined ? ' ' + esc(o.val) : ''}</code>`).join(' ')} 全部給它${opts.map(o => { const p = parseOpt(o.tok); return MEANING[p.base] ? `（${MEANING[p.base](o.val, 'in')}）` : ''; }).join('')}。` : '前面沒有記下的選項。';
+        snap(1, `輸入 #${idx} 是 <code>${esc(file)}</code>。${optSay}打開檔案，裡面有 ${parts}。${guessed ? `<span class="note">這個檔名不在示範資料夾裡，照副檔名 .${esc(e)} 假設它的內容。</span>` : ''}`, { range: [i, i + 2], focus: { in: idx } });
+        i += 2; continue;
+      }
+      const p = parseOpt(t);
+      if (UNSUPPORTED[p.base]) return fail(0, UNSUPPORTED[p.base], [], { range });
+      const def = OPT[p.base];
+      const takes = def ? !!def.arg : true;
+      const val = takes ? toks[i + 1] : undefined;
+      if (takes && val === undefined) return fail(0, `<code>${esc(t)}</code> 後面要接一個值。`, [`Option ${p.name} requires an argument.`], { range });
+      if (def && def.k === 'g') {
+        M.globals.push(t + (val !== undefined ? ' ' + val : ''));
+        snap(3, `<code>${esc(t)}${val !== undefined ? ' ' + esc(val) : ''}</code> 是全域選項，不屬於任何檔案，現在就生效。${p.base === 'y' ? '輸出檔已經存在時直接覆寫，不問。' : p.base === 'hide_banner' ? '不印開頭那一大段版本和編譯設定。' : ''}`, { range: [i, takes ? i + 2 : i + 1] });
+      } else {
+        M.pending.push({ tok: t, val });
+        const note = def ? '' : `<span class="note">這一頁沒有收錄 <code>${esc(t)}</code>，假設它要接一個值、屬於後面那個檔案。ffmpeg 自己會檢查它是不是真的有這個選項。</span>`;
+        snap(0, `<code>${esc(t)}${val !== undefined ? ' ' + esc(val) : ''}</code>：先記下來。還不知道它屬於哪個檔案，要等到後面出現 <code>-i 檔名</code> 或輸出檔名。${note}`, { range: [i, takes ? i + 2 : i + 1] });
+      }
+      i += takes ? 2 : 1; continue;
+    }
+    // 輸出檔
+    const opts = M.pending.splice(0);
+    const idx = M.outputs.length;
+    for (const o of opts) {
+      const p = parseOpt(o.tok), def = OPT[p.base];
+      if (def && def.k === 'in') {
+        return fail(2, `<code>${esc(o.tok)}</code> 只能當輸入選項，卻排在輸出檔 <code>${esc(t)}</code> 前面。把它移到 <code>-i</code> 前面。`,
+          [`Option ${p.name} (${def.d || '…'}) cannot be applied to output url ${t} -- you are trying to apply an input option to an output file or vice versa. Move this option before the file it belongs to.`, `Error parsing options for output file ${t}.`, 'Error opening output files: Invalid argument'], { range });
+      }
+    }
+    const fOpt = opts.find(o => o.tok === '-f');
+    const key = fOpt ? FMT_ALIAS[fOpt.val] : ext(t);
+    const out = { name: t, mux: null, opts: opts.map(o => ({ text: o.tok + (o.val !== undefined ? ' ' + o.val : ''), new: true, p: parseOpt(o.tok), val: o.val })), streams: [] };
+    if (t === '-' || t.startsWith('pipe:') || /^[a-z]+:\/\//i.test(t)) return fail(2, '這一頁只模擬寫到一般檔案。pipe 和串流網址之後的篇再講。', [], { range });
+    if (!key) {
+      M.outputs.push(out);
+      return fail(2, `輸出檔 <code>${esc(t)}</code> 沒有副檔名，也沒有用 <code>-f</code> 指定 container，ffmpeg 不知道要寫成什麼格式。`,
+        [`Unable to choose an output format for '${t}'; use a standard extension for the filename or specify the format manually.`, `Error initializing the muxer for ${t}: Invalid argument`, `Error opening output file ${t}.`, 'Error opening output files: Invalid argument'], { range, focus: { out: idx } });
+    }
+    if (!MUX[key]) {
+      M.outputs.push(out);
+      return fail(2, `這一頁沒有收錄 ${fOpt ? '<code>-f ' + esc(fOpt.val) + '</code>' : '.' + esc(key)} 這種輸出格式的規則。實際的 ffmpeg 認得很多格式，可以用 <code>ffmpeg -muxers</code> 查。`, [], { range, focus: { out: idx } });
+    }
+    out.mux = key;
+    M.outputs.push(out);
+    const optSay = opts.length ? `記下的 ${opts.map(o => `<code>${esc(o.tok)}${o.val !== undefined ? ' ' + esc(o.val) : ''}</code>`).join(' ')} 全部給它${opts.map(o => { const p = parseOpt(o.tok); return MEANING[p.base] ? `（${MEANING[p.base](o.val, 'out')}）` : ''; }).join('')}。` : '前面沒有記下的選項。';
+    snap(2, `不是選項的字，所以 <code>${esc(t)}</code> 是輸出 #${idx}。${optSay}container 是 ${MUX[key].name}，${fOpt ? '由 <code>-f</code> 指定' : '從副檔名 .' + esc(key) + ' 判斷'}。`, { range, focus: { out: idx } });
+    i += 1;
+  }
+  clearNew();
+  if (M.pending.length) {
+    const left = M.pending.splice(0);
+    tty('Trailing option(s) found in the command: may be ignored.', 'w');
+    const owner = M.outputs[M.outputs.length - 1];
+    if (owner) left.forEach(o => owner.opts.push({ text: o.tok + (o.val !== undefined ? ' ' + o.val : ''), dead: true, p: parseOpt(o.tok), val: o.val }));
+    const range = [toks.length - left.reduce((n, o) => n + (o.val !== undefined ? 2 : 1), 0), toks.length];
+    snap(4, `命令讀完了，${left.map(o => `<code>${esc(o.tok)}${o.val !== undefined ? ' ' + esc(o.val) : ''}</code>`).join(' ')} 後面沒有檔案可以給。ffmpeg 只印一行警告，照樣往下跑，這些選項完全沒有作用。<span class="warn">要讓它作用在輸出檔，寫在輸出檔名前面。</span>`, { range });
+  }
+  if (!M.outputs.length) return fail(5, '命令裡沒有輸出檔。ffmpeg 至少要一個輸出檔才會做事。', ['At least one output file must be specified'], {});
+
+  // ---- 2. 每個輸出檔挑 stream、決定 codec ----
+  const allIn = () => M.inputs.flatMap((f, fi) => f.streams.map((s, si) => ({ f, fi, s, si })));
+  const pending = []; // 寫 header 時才會發現的錯誤
+  for (let oi = 0; oi < M.outputs.length; oi++) {
+    const O = M.outputs[oi], mux = MUX[O.mux];
+    const live = O.opts.filter(o => !o.dead);
+    const has = b => live.some(o => o.p.base === b);
+    const disabled = { v: has('vn'), a: has('an'), s: has('sn'), d: has('dn') };
+    const maps = live.filter(o => o.p.base === 'map');
+    const add = (fi, si) => {
+      const s = M.inputs[fi].streams[si];
+      O.streams.push({ src: [fi, si], t: s.t, codecIn: s.codec, cls: 'new', path: null });
+      s.used = true;
+    };
+    if (maps.length) {
+      const chosen = [];
+      for (const m of maps) {
+        clearNew();
+        let v = m.val, neg = false, opt = false;
+        if (v.startsWith('-')) { neg = true; v = v.slice(1); }
+        if (v.endsWith('?')) { opt = true; v = v.slice(0, -1); }
+        const mm = /^(\d+)(?::(.*))?$/.exec(v);
+        if (!mm) return fail(5, `<code>-map ${esc(m.val)}</code> 的寫法這一頁不認得。`, [], { focus: { out: oi } });
+        const fi = +mm[1], spec = mm[2] || '';
+        if (fi >= M.inputs.length) return fail(5, `<code>-map ${esc(m.val)}</code> 要第 ${fi} 個輸入檔，但只有 ${M.inputs.length} 個（編號從 0 起）。`, [`Invalid input file index: ${fi}.`, `Failed to set value '${m.val}' for option 'map': Invalid argument`, `Error parsing options for output file ${O.name}.`, 'Error opening output files: Invalid argument'], { focus: { out: oi } });
+        const F = M.inputs[fi];
+        const counts = {};
+        const hits = [];
+        F.streams.forEach((s, si) => { const ti = counts[s.t] = (counts[s.t] ?? -1) + 1; if (s.cls !== 'off' && matchIn(spec, s, si, ti)) hits.push(si); });
+        if (neg) {
+          let removed = 0;
+          for (const c of chosen) if (c.fi === fi && hits.includes(c.si) && !c.off) { c.off = true; removed++; }
+          F.streams.forEach((s, si) => { s.used = chosen.some(c => !c.off && c.fi === fi && c.si === si) || M.outputs.some(o => o.streams.some(x => x.src[0] === fi && x.src[1] === si)); });
+          F.streams.forEach((s, si) => { if (hits.includes(si)) s.cls = 'cand'; });
+          snap(5, `<code>-map ${esc(m.val)}</code> 前面有減號：從前面選到的 stream 裡拿掉 ${hits.map(si => `<code>#${fi}:${si}</code>`).join('、') || '（沒有符合的）'}${removed ? '' : '，沒有東西被拿掉'}。`, { focus: { out: oi } });
+          continue;
+        }
+        if (!hits.length) {
+          if (opt) { snap(5, `<code>-map ${esc(m.val)}</code> 找不到符合的 stream，因為後面有 <code>?</code>，直接略過。`, { focus: { out: oi } }); continue; }
+          return fail(5, `<code>-map ${esc(m.val)}</code> 在 <code>${esc(F.name)}</code> 裡找不到符合的 stream。只想「有就放」的話，在後面加 <code>?</code>。<span class="note">9.1 的這行訊息把 specifier 印成了空字串，4.4.2 會印出 '${esc(m.val)}'。</span>`,
+            [`Stream map '' matches no streams.`, `To ignore this, add a trailing '?' to the map.`, `Failed to set value '${m.val}' for option 'map': Invalid argument`, `Error parsing options for output file ${O.name}.`, 'Error opening output files: Invalid argument'], { focus: { out: oi } });
+        }
+        hits.forEach(si => { chosen.push({ fi, si }); F.streams[si].cls = 'pick'; F.streams[si].used = true; });
+        snap(5, `<code>-map ${esc(m.val)}</code> 選到 ${hits.map(si => `<code>#${fi}:${si}</code>（${TYPE[F.streams[si].t]}）`).join('、')}，照順序排進輸出 #${oi}。${maps[0] === m ? '有 <code>-map</code>，這個輸出檔不再自動挑 stream。' : ''}`, { focus: { out: oi }, mapPreview: { oi, chosen: chosen.filter(c => !c.off).map(c => [c.fi, c.si]) } });
+      }
+      clearNew();
+      const kept = chosen.filter(c => !c.off);
+      const dropped = kept.filter(c => disabled[M.inputs[c.fi].streams[c.si].t]);
+      kept.filter(c => !disabled[M.inputs[c.fi].streams[c.si].t]).forEach(c => add(c.fi, c.si));
+      if (dropped.length) snap(5, `輸出選項 ${['vn', 'an', 'sn', 'dn'].filter(b => has(b)).map(b => `<code>-${b}</code>`).join('、')} 把 <code>-map</code> 選到的 ${dropped.map(c => `<code>#${c.fi}:${c.si}</code>`).join('、')} 拿掉。`, { focus: { out: oi } });
+    } else {
+      const csub = live.find(o => o.p.base === 'c' && (o.p.spec === 's' || o.p.spec.startsWith('s:')));
+      for (const ty of ['v', 'a', 's']) {
+        clearNew();
+        const label = TYPE[ty];
+        if (disabled[ty]) { snap(5, `沒有 <code>-map</code>，自動挑。${label}：有 <code>-${ty}n</code>，不挑。`, { focus: { out: oi } }); continue; }
+        let can = mux[ty];
+        if (ty === 's' && csub) can = csub.val;
+        if (!can) {
+          const exists = allIn().some(x => x.s.t === ty);
+          if (exists) snap(5, `沒有 <code>-map</code>，自動挑。${label}：${mux.name} 沒有預設的 ${label} 格式${ty === 's' ? '，又沒有用 <code>-c:s</code> 指定字幕 encoder' : ''}，不挑。${ty === 's' ? '輸入裡的字幕就這樣被丟掉，ffmpeg 不會警告。' : ''}`, { focus: { out: oi } });
+          continue;
+        }
+        let cands = allIn().filter(x => x.s.t === ty && x.s.cls !== 'off');
+        if (!cands.length) continue;
+        let best = null, why = '';
+        if (can === 'apic') {
+          cands.forEach(x => x.s.cls = 'cand');
+          snap(5, `沒有 <code>-map</code>，自動挑。video：mp3 只收封面圖（attached picture），輸入裡的 video 都不是封面圖，不挑。`, { focus: { out: oi } });
+          continue;
+        }
+        if (ty === 's') {
+          const kind = SUB_KIND[(ENC[can] || [])[1]] || 'text';
+          best = cands.find(x => (SUB_KIND[x.s.codec] || 'text') === kind) || null;
+          why = best ? '挑第一條字幕' : `${mux.name} 的預設字幕格式是${kind === 'image' ? '圖片' : '文字'}字幕，輸入裡沒有同一種的，不挑`;
+        } else {
+          const score = x => (x.s.def ? 5000000 : 0) + (ty === 'v' ? x.s.w * x.s.h : x.s.ch);
+          cands.forEach(x => { if (!best || score(x) > score(best)) best = x; });
+          why = cands.length === 1 ? '只有一條候選' : ty === 'v' ? '標成 default 的優先，再比解析度' : '標成 default 的優先，再比聲道數';
+        }
+        cands.forEach(x => x.s.cls = 'cand');
+        if (best) { best.s.cls = 'pick'; add(best.fi, best.si); }
+        const others = cands.filter(x => x !== best);
+        snap(5, `沒有 <code>-map</code>，自動挑。${label}：候選 ${cands.map(x => `<code>#${x.fi}:${x.si}</code>`).join('、')}，${why}${best ? `，挑 <code>#${best.fi}:${best.si}</code>` : ''}。${others.length && best ? `<span class="note">沒被挑到的 ${others.map(x => `<code>#${x.fi}:${x.si}</code>`).join('、')} 不會出現在輸出檔裡。要它們就用 <code>-map</code>。</span>` : ''}`, { focus: { out: oi } });
+      }
+    }
+    clearNew();
+    if (!O.streams.length) return fail(5, `輸出 #${oi} 一條 stream 都沒有。`, ['Output file does not contain any stream', `Error opening output file ${O.name}.`, 'Error opening output files: Invalid argument'], { focus: { out: oi } });
+
+    // 決定每條輸出 stream 的 codec
+    const typeCount = {};
+    for (let j = 0; j < O.streams.length; j++) {
+      clearNew();
+      const os = O.streams[j];
+      const ti = typeCount[os.t] = (typeCount[os.t] ?? -1) + 1;
+      os.cls = 'cur';
+      const cs = live.filter(o => o.p.base === 'c' && matchOut(o.p.spec, os, j, ti));
+      const label = `<code>#${oi}:${j}</code>（${TYPE[os.t]}，來自 <code>#${os.src[0]}:${os.src[1]}</code>）`;
+      let say = '';
+      if (cs.length > 1) {
+        const last = cs[cs.length - 1];
+        tty(`Multiple -codec/-c/-acodec/-vcodec/-scodec/-dcodec options specified for stream ${j}, only the last option '-codec${last.p.spec ? ':' + last.p.spec : ''} ${last.val}' will be used.`, 'w new');
+        say += `${cs.map(o => `<code>${esc(o.text)}</code>`).join('、')} 都符合這條，最後一個算數，ffmpeg 印一行警告。`;
+      }
+      const c = cs.length ? cs[cs.length - 1] : null;
+      const filt = live.filter(o => o.p.base === 'filter' && matchOut(o.p.spec, os, j, ti));
+      const implicit = live.filter(o => ['s', 'r', 'ac', 'ar', 'pix_fmt'].includes(o.p.base) && matchOut(o.p.spec, os, j, ti));
+      if (c && c.val === 'copy') {
+        os.path = { copy: true };
+        os.codecOut = os.codecIn;
+        os.line = `  Stream #${os.src[0]}:${os.src[1]} -> #${oi}:${j} (copy)`;
+        if (filt.length) {
+          os.cls = 'err'; os.path.badFilter = filt[filt.length - 1].val;
+          return fail(7, `${label}：<code>${esc(c.text)}</code> 符合，是 copy，但 <code>${esc(filt[filt.length - 1].text)}</code> 也要處理這一條。copy 的 packet 不會被解開，濾鏡拿不到 frame，ffmpeg 直接停下來。要加濾鏡就得重新編碼，例如把 video 改成 <code>-c:v libx264</code>，只讓 audio copy：<code>-c:a copy</code>。`,
+            [`Filtergraph '${filt[filt.length - 1].val}' was specified, but codec copy was selected. Filtering and streamcopy cannot be used together.`, `Error opening output file ${O.name}.`, 'Error opening output files: Invalid argument'], { focus: { out: oi } });
+        }
+        say += `${label}：${c ? `<code>${esc(c.text)}</code> 符合，` : ''}copy。${os.codecIn} 的 packet 不解開，直接交給 ${mux.name} 的 muxer。`;
+        if (implicit.length) say += `<span class="note">${implicit.map(o => `<code>${esc(o.text)}</code>`).join('、')} 要重新編碼才有作用，這條是 copy，ffmpeg 不報錯，只是沒有效果。</span>`;
+        snap(7, say, { focus: { out: oi, ost: j } });
+      } else {
+        let encName = c ? c.val : (os.t === 'd' ? null : mux[os.t]);
+        if (encName === 'apic') encName = 'png';
+        if (!encName) {
+          os.cls = 'err';
+          return fail(6, `${label}：沒有 <code>-c</code> 符合，${mux.name} 也沒有預設的 ${TYPE[os.t]} encoder，ffmpeg 不知道用什麼壓。用 <code>-c:${os.t}</code> 指定，或用 <code>-c:${os.t} copy</code>。`,
+            [`Automatic encoder selection failed Default encoder for format ${mux.name} (codec none) is probably disabled. Please choose an encoder manually.`, 'Error selecting an encoder', `Error opening output file ${O.name}.`, 'Error opening output files: Encoder not found'], { focus: { out: oi, ost: j } });
+        }
+        const real = ENC[encName] ? encName : ENC_ALIAS[encName];
+        if (!real) {
+          os.cls = 'err';
+          return fail(6, `${label}：<code>${esc(c.text)}</code> 符合，但這一頁不認得 ${esc(encName)} 這個 encoder。真的 ffmpeg 找不到時會這樣回報；拼字沒錯的話，用 <code>ffmpeg -encoders</code> 看你的 ffmpeg 有沒有編進這個 encoder。`,
+            [`Unknown encoder '${encName}'`, 'Error selecting an encoder', `Error opening output file ${O.name}.`, 'Error opening output files: Encoder not found'], { focus: { out: oi, ost: j } });
+        }
+        const [et, ecodec, edisp] = ENC[real];
+        if (et !== os.t) {
+          os.cls = 'err';
+          return fail(6, `${label}：<code>${esc(c.text)}</code> 符合，但 ${esc(real)} 是 ${TYPE[et]} 的 encoder，不能壓 ${TYPE[os.t]}。檢查 <code>-c</code> 後面的類型字母。`,
+            [`Invalid encoder type '${encName}'`, 'Error selecting an encoder', `Error opening output file ${O.name}.`, 'Error opening output files: Invalid argument'], { focus: { out: oi, ost: j } });
+        }
+        os.path = { dec: DEC[os.codecIn] || `${os.codecIn} (native)`, filt: filt.length ? filt[filt.length - 1].val : null, implicit: implicit.map(o => o.text), enc: real };
+        os.codecOut = ecodec;
+        os.line = `  Stream #${os.src[0]}:${os.src[1]} -> #${oi}:${j} (${os.path.dec} -> ${ecodec} (${edisp}))`;
+        say += `${label}：${c ? `<code>${esc(c.text)}</code> 符合，用 ${esc(real)}${real !== encName ? `（${esc(encName)} 對應到 ${esc(real)}）` : ''}` : `沒有 <code>-c</code> 符合，用 ${mux.name} 預設的 ${esc(real)}`}，重新編碼：先用 decoder 解成 frame，${filt.length ? `經過濾鏡 <code>${esc(filt[filt.length - 1].val)}</code>，` : ''}${implicit.length ? `套用 ${implicit.map(o => `<code>${esc(o.text)}</code>`).join('、')}，` : ''}再壓成 ${ecodec}。`;
+        if (!c && os.codecIn === ecodec) say += `<span class="note">輸入本來就是 ${ecodec}，但沒寫 <code>-c</code> 時 ffmpeg 一律重新編碼，不會自動改成 copy。</span>`;
+        snap(8, say, { focus: { out: oi, ost: j } });
+      }
+      // container 裝不裝得下
+      const okList = mux.ok && mux.ok[os.t];
+      if (okList && !okList.includes(os.codecOut)) pending.push({ oi, j, msg: (mux.err || (() => null))(os.codecOut, j), codec: os.codecOut, mux: mux.name, file: O.name });
+    }
+  }
+
+  // ---- 3. 印出 Stream mapping，開始跑 ----
+  clearNew();
+  tty('Stream mapping:', 'new');
+  M.outputs.forEach(O => O.streams.forEach(os => tty(os.line, 'new')));
+  if (pending.length) {
+    const p = pending[0];
+    const os = M.outputs[p.oi].streams[p.j];
+    os.cls = 'err';
+    if (p.msg) tty(p.msg, 'e');
+    tty('Could not write header (incorrect codec parameters ?): Invalid argument', 'e');
+    tty('Conversion failed!', 'e');
+    snap(9, `<span class="warn">對應表印出來了，但寫 ${esc(p.file)} 的 header 時失敗：${p.mux} 裝不下 ${p.codec}（<code>#${p.oi}:${p.j}</code>）。</span>${os.path && os.path.copy ? '這條是 copy，codec 和輸入一樣。可以改用輸出 container 裝得下的 encoder 重新編碼，或用 <code>-map</code> 不要這條，或換一個 container（mkv 幾乎什麼都能裝）。' : '換一個這個 container 裝得下的 encoder，或換一個 container。'}`, { focus: { out: p.oi, ost: p.j }, bad: true });
+    return { steps, toks };
+  }
+  const n = M.outputs.reduce((k, O) => k + O.streams.length, 0);
+  snap(9, `全部決定好了。ffmpeg 印出 Stream mapping：${n} 條輸出 stream，每條一行，和「檔案與 stream」裡的輸出 stream 一一對應。接著開始讀輸入、處理、寫檔。`, {});
+  return { steps, toks };
+}
+// ==== sim end ====
+
+const PRESETS = [
+  { label: '換 container', cmd: 'ffmpeg -i in.mkv -c copy out.mp4' },
+  { label: '重新壓縮', cmd: 'ffmpeg -i in.mp4 -c:v libx264 -crf 28 -preset fast -c:a copy smaller.mp4' },
+  { label: '縮成 720p', cmd: 'ffmpeg -i in.mp4 -vf scale=-2:720 -c:a copy small.mp4' },
+  { label: '抽出音訊', cmd: 'ffmpeg -i in.mp4 -vn -c:a copy audio.m4a' },
+  { label: '轉成 mp3', cmd: 'ffmpeg -i in.mp4 -vn -b:a 192k audio.mp3' },
+  { label: '剪一段', cmd: 'ffmpeg -ss 60 -i in.mp4 -t 30 -c copy clip.mp4' },
+  { label: '挑音軌', cmd: 'ffmpeg -i movie.mkv -map 0:v -map 0:a:1 -c copy jpn.mkv' },
+  { label: '換配音', cmd: 'ffmpeg -i in.mp4 -i voice.wav -map 0:v -map 1:a -c:v copy -c:a aac -shortest dub.mp4' },
+  { label: '一次兩個輸出', cmd: 'ffmpeg -i in.mp4 -c:v libx264 -crf 28 small.mp4 -vn -c:a copy audio.m4a' },
+];
+const TRAPS = [
+  { label: '音軌和字幕不見了', cmd: 'ffmpeg -i movie.mkv -c copy out.mp4' },
+  { label: '字幕放不進 mp4', cmd: 'ffmpeg -i movie.mkv -map 0 -c copy out.mp4' },
+  { label: '選項寫在最後', cmd: 'ffmpeg -i in.mp4 out.mp4 -c:v libx265' },
+  { label: '選項寫在 -i 前', cmd: 'ffmpeg -crf 28 -i in.mp4 out.mp4' },
+  { label: 'copy 加濾鏡', cmd: 'ffmpeg -i in.mp4 -c copy -vf scale=-2:720 out.mp4' },
+];
+
+const state = { res: null, k: 0 };
+
+function renderStep() {
+  const res = state.res;
+  if (!res || !res.steps) return;
+  const s = res.steps[state.k];
+  const used = new Set(res.steps.map(t => t.rule));
+  if (used.has(7) || used.has(8)) used.add(6); // copy 和重新編碼的那一步都先經過「找符合的 -c」
+  $('pseudo').innerHTML = RULES.map((r, i) =>
+    `<span class="pl${i === s.rule ? ' on' : ''}${used.has(i) ? '' : ' cm'}">${String(i + 1).padEnd(3)}${esc(r)}</span>`).join('');
+
+  const rg = s.range || [-1, -1];
+  const lastRange = res.steps.slice(0, state.k + 1).reduce((m, t) => t.range ? t.range[1] : m, 0);
+  $('tokens').innerHTML = '<span class="lbl">ffmpeg</span>' + res.toks.map((t, i) => {
+    const cls = i >= rg[0] && i < rg[1] ? 'cur' : i >= lastRange ? 'todo' : '';
+    return `<span class="${cls}">${esc(t)}</span>`;
+  }).join('');
+  const M = s.M;
+  $('pending').innerHTML = `<span>記下、還沒給出去的選項：</span>${M.pending.length ? M.pending.map(o => `<code>${esc(o.tok)}${o.val !== undefined ? ' ' + esc(o.val) : ''}</code>`).join('') : '<span>（沒有）</span>'}`;
+
+  const f = s.focus || {};
+  const opts = list => list.length ? `<div class="opts">${list.map(o => `<code class="${o.new ? 'new' : ''}${o.dead ? ' dead' : ''}">${esc(o.text)}</code>`).join('')}</div>` : '';
+  const ins = M.inputs.map((F, fi) => `<div class="fcard${f.in === fi ? ' cur' : ''}">
+      <div class="fh"><b>輸入 #${fi}</b><code>${esc(F.name)}</code><span class="fmt">${esc(F.fmt)}${F.guessed ? '（猜的）' : ''}</span></div>
+      ${opts(F.opts)}
+      <ul>${F.streams.map((st, si) => `<li class="${st.cls}"><code>#${fi}:${si}</code> <span class="ty">${TYPE[st.t]}</span> ${esc(st.codec)}${st.lang ? ` (${st.lang})` : ''} <span class="dim">${esc(st.info)}${st.def ? ' default' : ''}</span></li>`).join('')}</ul>
+    </div>`).join('') || '<div class="fcard"><div class="empty">還沒有輸入檔</div></div>';
+  const preview = s.mapPreview;
+  const outs = M.outputs.map((O, oi) => {
+    const mux = O.mux ? MUX[O.mux].name : '?';
+    let rows = O.streams.map((os, j) => {
+      const p = os.path;
+      let path = '';
+      if (p && p.copy) path = `<span class="path"><i class="cp">copy</i>${p.badFilter ? `<b>+</b><i class="x">${esc(p.badFilter)}</i>` : ''}<b>→</b>${esc(os.codecOut)}</span>`;
+      else if (p) path = `<span class="path"><i>decode ${esc(p.dec.split(' ')[0])}</i><b>→</b>${p.filt ? `<i class="flt">${esc(p.filt)}</i><b>→</b>` : ''}${p.implicit.length ? `<i class="flt">${esc(p.implicit.join(' '))}</i><b>→</b>` : ''}<i>encode ${esc(p.enc)}</i><b>→</b>${esc(os.codecOut)}</span>`;
+      return `<li class="${os.cls}"><code>#${oi}:${j}</code> <span class="ty">${TYPE[os.t]}</span> <span class="dim">← #${os.src[0]}:${os.src[1]}</span>${path}</li>`;
+    }).join('');
+    if (preview && preview.oi === oi && !O.streams.length) rows = preview.chosen.map(([fi, si], j) => `<li class="new"><code>#${oi}:${j}</code> <span class="ty">${TYPE[M.inputs[fi].streams[si].t]}</span> <span class="dim">← #${fi}:${si}</span></li>`).join('');
+    const bad = s.bad && f.out === oi;
+    return `<div class="fcard${bad ? ' bad' : f.out === oi ? ' cur' : ''}">
+      <div class="fh"><b>輸出 #${oi}</b><code>${esc(O.name)}</code><span class="fmt">${esc(mux)}</span></div>
+      ${opts(O.opts)}
+      ${rows ? `<ul>${rows}</ul>` : '<div class="empty">還沒有 stream</div>'}
+    </div>`;
+  }).join('') || '<div class="fcard"><div class="empty">還沒有輸出檔</div></div>';
+  $('graph').innerHTML = `<div class="col"><div class="col-h">輸入</div>${ins}</div><div class="col"><div class="col-h">輸出</div>${outs}</div>`;
+
+  $('tty').innerHTML = M.tty.length ? M.tty.map(l => `<span class="${l.cls}">${esc(l.text)}</span>`).join('\n') : '<span class="dim">（還沒有）</span>';
+  $('say').innerHTML = s.say;
+}
+
+const stepper = site.stepper(document.querySelector('[data-stepper]'), { onChange: k => { state.k = k; renderStep(); } });
+
+function rebuild() {
+  const src = $('cmd').value;
+  const res = simulate(src);
+  document.querySelectorAll('#presets button, #traps button').forEach(b => b.classList.toggle('chosen', b.dataset.cmd === src.trim()));
+  $('errs').textContent = res.err || '';
+  if (res.err) return;
+  state.res = res;
+  stepper.setTotal(res.steps.length - 1);
+  stepper.set(0);
+}
+
+function addButtons(box, items) {
+  items.forEach(it => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = it.label; b.dataset.cmd = it.cmd;
+    b.addEventListener('click', () => { $('cmd').value = it.cmd; rebuild(); });
+    $(box).appendChild(b);
+  });
+}
+addButtons('presets', PRESETS);
+addButtons('traps', TRAPS);
+let timer = null;
+$('cmd').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(rebuild, 300); });
+$('cmd').value = PRESETS[0].cmd;
+rebuild();
+</script>
+</body>
+</html>

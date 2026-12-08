@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>從 /dev/video0 讀影像</title>
+<meta name="description" content="程式怎麼從 /dev/video0 拿到一張張影像：QUERYCAP、S_FMT、REQBUFS、mmap、QBUF、STREAMON、DQBUF。逐步看幾塊 buffer 在程式和 driver 之間輪轉，程式太慢時 frame 怎麼被丟掉、延遲怎麼變長，以及在 Raspberry Pi 這種 media controller 平台上每個呼叫在 kernel 裡做什麼。以 Linux v7.3 為準。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
+<style>
+/* Layout: one reading column. Step-by-step workbench: scenario and buffer-count presets, the stepper, then three
+   panels: the capture program (current line marked), where each buffer is right now (four lanes in cycle order,
+   plus a strip of the frames the sensor sent: delivered, dropped, being filled), and what the program can see
+   (time, its own state, the format, the last DQBUF result, counts). */
+table.cmp { min-width: 38rem; }
+
+.work.cap { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); grid-template-areas: "prog lanes" "vars lanes"; align-items: start; }
+.work.cap > .p-prog { grid-area: prog; }
+.work.cap > .p-lanes { grid-area: lanes; }
+.work.cap > .p-vars { grid-area: vars; }
+@media (max-width: 980px) { .bench .work.cap { grid-template-areas: "prog" "lanes" "vars"; } }
+.work.cap .pseudo .pl { white-space: pre-wrap; padding-left: calc(0.3rem + 4ch); text-indent: -4ch; }
+
+.lanes { display: flex; flex-direction: column; gap: 0.1rem; padding: 0.6rem 0.75rem; }
+.lane { border: 1px solid var(--line); border-radius: 3px; padding: 0.3rem 0.5rem; }
+.lane .lh { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; font-size: 0.78rem; font-weight: 700; }
+.lane .fl { font-family: var(--font-mono); font-size: 0.64rem; font-weight: 400; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; min-height: 2.2rem; margin-top: 0.2rem; }
+.chips .none { font-size: 0.75rem; color: var(--muted); }
+.chip { display: inline-flex; flex-direction: column; align-items: center; min-width: 2.8rem; padding: 0.05rem 0.35rem; border: 1px solid var(--line); border-radius: 3px; background: var(--bg); font-family: var(--font-mono); font-size: 0.78rem; font-weight: 600; line-height: 1.3; }
+.chip small { font-size: 0.62rem; font-weight: 400; color: var(--muted); white-space: nowrap; }
+.chip.chg { border-color: var(--hit); background: var(--hit-soft); }
+.chip.unmapped { border-style: dashed; color: var(--muted); }
+.lane-arrow { font-family: var(--font-mono); font-size: 0.68rem; color: var(--muted); padding: 0.05rem 0 0.05rem 0.6rem; }
+
+.frames { display: flex; flex-wrap: wrap; gap: 0.25rem; padding: 0.6rem 0.75rem; }
+.frames .none { font-size: 0.75rem; color: var(--muted); }
+.fr { min-width: 2.3rem; padding: 0.05rem 0.25rem; border: 1px solid var(--line); border-radius: 3px; text-align: center; font-family: var(--font-mono); font-size: 0.7rem; line-height: 1.35; }
+.fr small { display: block; font-size: 0.6rem; color: var(--muted); }
+.fr.fill { background: var(--mark); border-color: var(--ink); }
+.fr.got { background: var(--hit-soft); border-color: var(--hit); }
+.fr.drop, .fr.lost { background: var(--miss-soft); border-color: var(--miss); }
+
+.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.25rem 0.6rem; margin: 0; padding: 0.6rem 0.75rem; align-items: baseline; }
+.kv dt { color: var(--muted); font-size: 0.75rem; line-height: 1.6; }
+.kv dd { margin: 0; padding: 0 0.3rem; border-radius: 3px; font-family: var(--font-mono); font-size: 0.74rem; line-height: 1.6; overflow-wrap: anywhere; }
+.kv dd.chg { background: var(--hit-soft); }
+.kv dd .gap { color: var(--miss); }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← Linux kernel 怎麼運作</a>
+    <h1>從 <span class="mono">/dev/video0</span> 讀影像</h1>
+    <p class="lead"><a href="../v4l2-driver/">V4L2 camera driver</a>那一篇從 driver 那一側看相機，這一篇站到程式這一側。讀檔案是 <code>open</code> 之後直接 <code>read</code>；讀相機在 <code>open</code> 之後，還要先下五、六個 ioctl、再 <code>mmap</code>。原因是相機不等人：sensor 每 33 ms 送出一張，程式慢了，影像不會留在原地等你。V4L2 的解法是讓程式和 driver 輪流交換幾塊 buffer，資料本身一個 byte 都不複製。這一篇照官方的 capture 範例走一遍，看 buffer 怎麼輪轉、程式跟不上時 frame 怎麼被丟掉，最後回到 camera driver 那一篇的 Pi 4，看同一串呼叫在 kernel 裡各做了什麼。</p>
+  </header>
+
+  <section class="prose">
+    <h2>為什麼不用 read()</h2>
+    <p><span class="term" data-def="Video for Linux 2。Linux kernel 處理相機、影像擷取卡、編解碼器的框架，提供 /dev/videoN 這類裝置和一組 ioctl。">V4L2</span> 定義了兩種拿影像的方法。兩種都先用 <code>open()</code> 打開 <code>/dev/videoN</code> 拿到 fd，差別在之後怎麼拿資料。一種是 <code>read()</code>：每呼叫一次拿到一張 frame，像讀檔一樣。另一種叫 streaming I/O：程式和 driver 之間只交換「第幾塊 buffer 好了」這種指標，影像留在雙方都看得到的同一塊記憶體裡。</p>
+    <p><code>read()</code> 看起來簡單，但 kernel 文件把它列為比較差的方法：它只回傳像素，不附 frame 編號和時間戳，程式就無法知道中間有沒有掉 frame，也沒辦法和其他感測器的資料對時間。文件也明說 driver 不一定要實作它。實際上最常見的兩個 camera driver 都沒有實作：USB 攝影機的 uvcvideo 和 Raspberry Pi 的 unicam，<code>VIDIOC_QUERYCAP</code> 回報的能力只有 <code>V4L2_CAP_VIDEO_CAPTURE</code> 和 <code>V4L2_CAP_STREAMING</code>，沒有 <code>V4L2_CAP_READWRITE</code>。所以讀 <code>/dev/video0</code> 幾乎一定是走 streaming。</p>
+    <p>streaming 保證的是 kernel 和程式之間不再複製。buffer 本身怎麼被填滿，要看 driver：unicam 讓接收端硬體用 <span class="term" data-def="Direct Memory Access。硬體自己把資料搬進記憶體，不經過 CPU。">DMA</span> 直接寫進去；uvcvideo 收到的是一個個 USB 封包，由 kernel 把封包內容複製進 buffer。不管哪一種，程式拿到的都是那塊 buffer 本身，不是又一份副本。</p>
+  </section>
+
+  <section class="prose">
+    <h2>兩條佇列：每塊 buffer 現在在誰手上</h2>
+    <p>kernel 文件用兩條佇列描述 streaming。<strong>incoming 佇列</strong>放程式交給 driver 的空 buffer，driver 要寫下一張 frame 時從這裡拿。<strong>outgoing 佇列</strong>放 driver 寫好的 buffer，等程式來拿。程式用 <code>VIDIOC_QBUF</code> 把 buffer 放進 incoming，用 <code>VIDIOC_DQBUF</code> 從 outgoing 取出。兩條佇列都是先進先出，所以程式從 outgoing 拿到的永遠是還沒拿的 frame 裡最舊的那張。<span class="sn">文件只保證「概念上」是 FIFO：程式可以不照 DQBUF 的順序 QBUF 回去，driver 也可以不照順序使用 incoming 裡的空 buffer，例如為了重用 cache 裡的 scatter-gather 表。buffer 的 index 只是名字，跟順序無關。這一頁的模擬一律照 FIFO。</span></p>
+    <p>這兩條佇列把兩種節奏隔開：sensor 照固定的時脈送 frame，程式會被排程、被磁碟和網路拖慢。只要 incoming 裡還有空 buffer，程式偶爾慢一下也不會掉 frame。</p>
+    <p>從程式這邊用 <code>VIDIOC_QUERYBUF</code> 看，一塊 buffer 永遠在下面四個位置之一。kernel 裡管理 buffer 的共用程式碼叫 <span class="term" data-def="videobuf2，簡稱 vb2。V4L2 driver 共用的 buffer 管理程式碼：配置記憶體、維護兩條佇列、處理 QBUF、DQBUF、mmap、poll。driver 只要實作「拿到一塊空 buffer」和「寫好了」這兩件事。">videobuf2</span>，它內部的狀態名稱也列在表裡：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>位置</th><th>QUERYBUF 看到的 flags</th><th>vb2 狀態</th><th>誰可以讀寫這塊記憶體</th><th>怎麼離開</th></tr></thead>
+      <tbody>
+        <tr><td class="name">程式手上</td><td>QUEUED、DONE 都沒設</td><td class="num">DEQUEUED</td><td>程式</td><td>程式呼叫 QBUF</td></tr>
+        <tr><td class="name">incoming 佇列</td><td class="num">QUEUED</td><td class="num">QUEUED</td><td>driver（還沒開始寫）</td><td>下一張 frame 開始時被 driver 拿走</td></tr>
+        <tr><td class="name">driver 填寫中</td><td class="num">QUEUED</td><td class="num">ACTIVE</td><td>driver、DMA</td><td>這張 frame 寫完</td></tr>
+        <tr><td class="name">outgoing 佇列</td><td class="num">DONE</td><td class="num">DONE</td><td>沒有人在寫，等程式拿</td><td>程式呼叫 DQBUF</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>QUEUED 和 DONE 不會同時出現；兩個都沒設，就表示 buffer 在程式手上。從程式的角度看，incoming 和「填寫中」沒有差別，都是「交出去了，還沒回來」。這段期間程式不能碰那塊記憶體：kernel 文件對 DMABUF 的說法是「結果未定義」，實務上就是讀到寫了一半的影像，或者寫壞下一張。</p>
+  </section>
+
+  <section class="prose">
+    <h2>照 capture.c 寫成步驟</h2>
+    <p>kernel 文件附了一個完整的範例程式 <code>capture.c</code>。把錯誤處理拿掉、只留 MMAP 那條路，剩下這些：</p>
+<pre class="code">1   fd = open("/dev/video0", O_RDWR | O_NONBLOCK)
+2   ioctl(fd, VIDIOC_QUERYCAP, &amp;cap)        <span class="c">// 確認能 capture、支援 streaming</span>
+3   fmt = { 640, 480, YUYV }
+4   ioctl(fd, VIDIOC_S_FMT, &amp;fmt)           <span class="c">// 回填 bytesperline、sizeimage</span>
+5   req = { count = 4, memory = MMAP }
+6   ioctl(fd, VIDIOC_REQBUFS, &amp;req)         <span class="c">// req.count 改成實際配到的數量</span>
+7   for i = 0 .. req.count-1
+8       ioctl(fd, VIDIOC_QUERYBUF, &amp;b[i])   <span class="c">// 拿到 length 和 m.offset</span>
+9       start[i] = mmap(b[i].length, MAP_SHARED, fd, b[i].m.offset)
+10  for i = 0 .. req.count-1
+11      ioctl(fd, VIDIOC_QBUF, &amp;b[i])       <span class="c">// 空 buffer 交給 driver</span>
+12  ioctl(fd, VIDIOC_STREAMON, &amp;type)
+13  while running
+14      poll(fd, POLLIN, 2000 ms)           <span class="c">// 等 outgoing 有東西</span>
+15      ioctl(fd, VIDIOC_DQBUF, &amp;buf)       <span class="c">// 拿回一塊寫好的</span>
+16      process(start[buf.index], buf.bytesused)
+17      ioctl(fd, VIDIOC_QBUF, &amp;buf)        <span class="c">// 用完還給 driver</span>
+18  ioctl(fd, VIDIOC_STREAMOFF, &amp;type)      <span class="c">// 兩條佇列清空</span>
+19  for i: munmap(start[i]);  close(fd)</pre>
+    <p><strong>第 1–4 行：確認裝置，談格式。</strong><code>O_RDWR</code> 是必要的，後面的 ioctl 和可寫的 <code>mmap</code> 都需要它。<code>VIDIOC_S_FMT</code> 是協商：要求的尺寸或格式 driver 做不到時，它會改成最接近的值，而不是回傳錯誤。所以程式一律用 driver 回填的 <code>width</code>、<code>height</code>、<code>bytesperline</code>、<code>sizeimage</code>，不用自己要求的值。這些欄位怎麼從 fourcc 算出來，見上一篇<a href="../v4l2-formats/">V4L2 影像格式名稱怎麼讀</a>。</p>
+    <p><strong>第 5–9 行：要 buffer，對應進位址空間。</strong><code>VIDIOC_REQBUFS</code> 請 driver 在 kernel 裡配置 <code>count</code> 塊 buffer，配到的數量寫回 <code>count</code>：記憶體不夠時會比要求的少，甚至是 0；driver 需要更多才能運作時也可能變多。接著對每一塊呼叫 <code>VIDIOC_QUERYBUF</code>，拿到它的長度和一個 <code>m.offset</code>，再把這兩個數字原樣交給 <span class="term" data-def="把一段記憶體對應進程式的位址空間。對 V4L2 裝置的 fd 呼叫時，對應的是 driver 配置的 buffer，程式和 driver 看到的是同一塊實體記憶體。"><code>mmap</code></span>。<code>m.offset</code> 不是檔案裡的位置，而是 vb2 編給每塊 buffer 的代號，kernel 在 <code>mmap</code> 時用它認出你要的是哪一塊。<span class="sn">vb2 的編法是把 buffer index 左移 PAGE_SHIFT + 3 bit：4 KiB page 時左移 15 bit，所以四塊 buffer 的 offset 是 0x0、0x8000、0x10000、0x18000。低 3 bit 的空間留給同一塊 buffer 的不同 plane。</span><code>MAP_SHARED</code> 讓程式和 driver 看到同一塊實體記憶體，之後 DQBUF 只要告訴程式 index，程式就到 <code>start[index]</code> 去讀。</p>
+    <p><strong>第 10–12 行：先把空 buffer 全部交出去，再開始。</strong>剛對應好的 buffer 都在程式手上，driver 還拿不到。範例的做法是先全部 QBUF，再 <code>VIDIOC_STREAMON</code>。STREAMON 之前，即使 incoming 裡有空 buffer，硬體也不會開始寫。<span class="sn">有些硬體至少要有幾塊 buffer 排著才能啟動 DMA，driver 會在 vb2 設 <code>min_queued_buffers</code>（unicam 設 1）。STREAMON 時排的 buffer 不夠，vb2 會先記下「已經 STREAMON」，等 QBUF 湊到數量才真的啟動硬體。</span></p>
+    <p><strong>第 13–17 行：迴圈。</strong><code>poll</code> 睡到 outgoing 有東西為止；<code>VIDIOC_DQBUF</code> 取出最舊的那塊，driver 順便填好 <code>index</code>、<code>bytesused</code>、<code>sequence</code>、<code>timestamp</code>；處理完再 QBUF 還回去。範例用 <code>O_NONBLOCK</code> 打開裝置，所以 DQBUF 在沒有東西時會立刻回傳 <code>EAGAIN</code>，等待全部交給 poll。少了這個 flag，DQBUF 自己會睡著等。</p>
+    <p><strong>第 18–19 行：收尾。</strong><code>VIDIOC_STREAMOFF</code> 停掉硬體，把兩條佇列都清空，所有 buffer 回到程式這邊。已經寫好、還在 outgoing 裡沒拿的 frame 就此丟掉。</p>
+  </section>
+
+  <section class="bench" aria-label="逐步執行">
+    <div class="row presets" id="scenes"><span class="lbl">情境</span></div>
+    <div class="row presets" id="counts"><span class="lbl">buffer 數</span></div>
+
+    <div class="row">
+      <div class="controls" data-stepper>
+        <button type="button" data-step="reset">重來</button>
+        <button type="button" data-step="prev">上一步</button>
+        <button type="button" data-step="next" class="primary">下一步</button>
+        <button type="button" data-step="play">播放</button>
+        <input type="range" min="0" max="0" value="0" aria-label="步驟">
+        <span class="count"></span>
+      </div>
+      <p class="hint">裝置是 USB 攝影機，640×480 YUYV、30 fps：每 33 ms 開始送一張，大約 25 ms 送完。黃色是程式正在執行的那一行，以及正在被填寫的 frame；綠框是這一步移動的 buffer，綠底是交到程式手上的 frame；紫色是丟掉的 frame。</p>
+    </div>
+
+    <div class="row work cap">
+      <div class="panel p-prog">
+        <div class="panel-head"><span>程式</span></div>
+        <pre class="pseudo" id="pseudo"></pre>
+      </div>
+      <div class="panel p-lanes">
+        <div class="panel-head"><span>每塊 buffer 在誰手上</span></div>
+        <div class="lanes" id="lanes"></div>
+        <div class="panel-head"><span>sensor 送出的 frame</span><span class="sub">最近 12 張</span></div>
+        <div class="frames" id="frames"></div>
+      </div>
+      <div class="panel p-vars">
+        <div class="panel-head"><span>程式看得到的</span></div>
+        <dl class="kv" id="vars"></dl>
+      </div>
+    </div>
+
+    <div class="row"><p class="say" id="say" aria-live="polite"></p></div>
+  </section>
+
+  <section class="prose">
+    <h2>sequence 的缺號就是丟掉的 frame</h2>
+    <p>DQBUF 回來的 <code>struct v4l2_buffer</code> 裡，最有用的兩個欄位是 <code>sequence</code> 和 <code>timestamp</code>。<code>sequence</code> 是 driver 數的 frame 編號，而且是照 sensor 送出的張數數，不是照交給程式的張數數：沒有空 buffer 而丟掉的那張，號碼照樣用掉。uvcvideo 的原始碼註解寫得很直接：「不管 buffer 的狀態如何都把 sequence 加一，這樣不連續的編號一定代表掉了 frame。」unicam 的 interrupt handler 也有同樣用意的註解。所以程式只要記住上一張的 <code>sequence</code>，相減大於 1 就知道中間丟了幾張。</p>
+    <p><code>timestamp</code> 是這張 frame 第一個 byte 到達的時間，用的是 <code>CLOCK_MONOTONIC</code>。<span class="sn">用哪個時鐘由 <code>flags</code> 裡的 <code>V4L2_BUF_FLAG_TIMESTAMP_MASK</code> 那幾個 bit 說明。uvcvideo 和 unicam 都是 MONOTONIC，跟 <code>clock_gettime(CLOCK_MONOTONIC)</code> 可以直接相減。</span>程式拿到 buffer 時，用 <code>clock_gettime(CLOCK_MONOTONIC)</code> 減掉它，就是這張影像從開始拍到交到程式手上隔了多久。上面的 workbench 每次 DQBUF 都會算這個延遲，「一直太慢」那個情境裡，這個數字會一路變大。</p>
+    <p>DQBUF 的 <code>flags</code> 還可能帶 <code>V4L2_BUF_FLAG_ERROR</code>：傳輸出了可以恢復的錯誤，這張的內容可能壞了，但 buffer 照常可以 QBUF 回去繼續用。</p>
+  </section>
+
+  <section class="prose">
+    <h2>buffer 數量買到的是什麼</h2>
+    <p>在 workbench 裡切換「偶爾卡一下」和「一直太慢」，再換 buffer 數，會看到兩種完全不同的情況。</p>
+    <p><strong>平均跟得上，只是偶爾卡一下：多幾塊 buffer 就不會掉。</strong>程式卡住的那段時間，手上只有一塊 buffer，其餘的都能用來接新的 frame。卡住期間開始送的 frame 有幾張，就需要幾塊空 buffer 接住。workbench 裡程式卡了 95 ms，這段時間有 3 張 frame 開始送：4 塊 buffer 剛好接住，3 塊掉 1 張，2 塊掉 2 張。等程式恢復，它會一口氣把 outgoing 裡積著的幾張拿完，這幾張的延遲比較長，之後又回到正常。</p>
+    <p><strong>平均就是跟不上：多幾塊 buffer 也一樣掉，而且延遲更長。</strong>程式每 P ms 還一塊 buffer，driver 每 T ms 要一塊，P 比 T 大時，長期下來只有 T/P 的 frame 拿得到，buffer 再多也一樣；workbench 裡 P = 50、T = 33，大約每 3 張掉 1 張。更糟的是延遲：outgoing 是先進先出，程式永遠先拿最舊的那張，buffer 越多，排在前面的舊 frame 就越多。延遲最後會停在大約 <code>(N − 1) × P</code>，N 是 buffer 數。4 塊 buffer 時落在 117 到 150 ms 之間，程式看到的大約是 4 張以前的畫面。</p>
+    <details>
+      <summary>證明：程式太慢時，延遲會停在 <code>(N − 1) × P</code> 附近</summary>
+      <p>假設程式處理一張要 P ms，比 frame 間隔 T 長，而且 <code>(N − 1) × P</code> 比 T 加上一張 frame 送完所需的時間還長，所以程式要拿下一張時，它一定已經寫好了。</p>
+      <p>程式在時間 q 把 buffer B 還回去。driver 一直缺 buffer，B 會在下一張 frame 開始時被拿走，也就是 q 之後 T 以內，這張 frame 的 timestamp 就落在 <code>(q, q + T]</code> 之間。outgoing 是先進先出，程式又是照拿到的順序還，所以 N 塊 buffer 會以固定的順序輪轉：B 還回去之後，程式要先把另外 N − 1 塊各處理一次，才會再拿到 B，那時是 <code>q + (N − 1) × P</code>。兩者相減，延遲落在 <code>[(N − 1) × P − T, (N − 1) × P)</code> 之間。</p>
+      <p>丟 frame 的比例也從同一個輪轉看得出來：每 P ms 只有一塊 buffer 回到 incoming，每塊 buffer 接一張 frame，所以每 P ms 只收得到一張，其餘的 1 − T/P 都丟掉，和 N 無關。</p>
+    </details>
+    <p>所以 buffer 數量只解決抖動，不解決慢。要低延遲，程式就得比 frame rate 快，或者主動丟掉舊的 frame：每次 poll 回來，就用非阻塞的 DQBUF 把 outgoing 裡的 buffer 全部拿出來，只處理最新的那張，其他的立刻 QBUF 回去。buffer 也不是越多越好：每一塊都是一整張 frame 的記憶體，而且被 driver 拿著的期間不能 swap 出去。這一頁的例子一塊是 614,400 bytes；1080p 的 NV12 一塊就超過 3 MB。</p>
+    <p>另一種卡住的方式是「漏了 QBUF」：處理失敗時直接 <code>continue</code>，跳過了還 buffer 那一行。每漏一次，driver 就永久少一塊 buffer；全部漏光之後，driver 每一張都只能丟，outgoing 永遠是空的，<code>poll</code> 等滿 2 秒逾時。capture.c 在這裡印出 <code>select timeout</code> 結束。從外面看像是相機壞了，其實是程式自己把 buffer 全拿走了。</p>
+  </section>
+
+  <section class="prose">
+    <h2>MMAP 之外：USERPTR 和 DMABUF</h2>
+    <p>上面用的都是 <code>V4L2_MEMORY_MMAP</code>：buffer 由 driver 配置，程式 <code>mmap</code> 進來。<code>VIDIOC_REQBUFS</code> 的 <code>memory</code> 欄位還有兩個選項，差別在記憶體是誰配置的：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>memory</th><th>記憶體誰配置</th><th>QBUF 時交出什麼</th><th>uvcvideo</th><th>unicam</th></tr></thead>
+      <tbody>
+        <tr><td class="name">MMAP</td><td>driver，在 REQBUFS 時</td><td>buffer 的 index</td><td>支援</td><td>支援</td></tr>
+        <tr><td class="name">USERPTR</td><td>程式自己 <code>malloc</code></td><td>位址和長度；kernel 在 QBUF 時把那些 page 鎖在實體記憶體裡，DQBUF 後才放開</td><td>支援</td><td>不支援</td></tr>
+        <tr><td class="name">DMABUF</td><td>另一個裝置的 driver，例如 GPU、顯示器或硬體編碼器</td><td>一個 dma-buf 的 fd</td><td>支援</td><td>支援</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>USERPTR 的記憶體由程式隨意配置，實體上通常是散開的 page，硬體 DMA 不一定能直接寫，所以像 unicam 這種靠 DMA 寫入的接收端不提供。DMABUF 才是現在把影像交給別的硬體的標準做法：buffer 由顯示或編碼器那一邊配置，相機直接寫進去，CPU 從頭到尾不碰像素。兩者的迴圈和 MMAP 完全一樣，只是不用 QUERYBUF 和 <code>mmap</code>，改在 QBUF 時交出位址或 fd。</p>
+    <p>MMAP 拿到的記憶體在某些平台上不經 cache。<a href="../v4l2-driver/">V4L2 camera driver</a>那一篇講過，Pi 4 的 unicam 就是這樣：保證讀到 DMA 剛寫的新資料，但 CPU 在上面逐像素處理很慢。所以實務上分兩種情況：影像要交給 ISP、GPU 或編碼器，就用 DMABUF 直接傳過去，CPU 不碰像素；CPU 一定要處理，就先把整張依序複製到一般的記憶體再算，依序讀一遍比在不經 cache 的記憶體上隨機讀快得多。</p>
+  </section>
+
+  <section class="prose">
+    <h2>換到 Pi 4 接 IMX219：每個呼叫在 kernel 裡做什麼</h2>
+    <p>上面一直用 USB 攝影機，因為 uvcvideo 只有一個 video device，<code>capture.c</code> 照抄就能跑。換成<a href="../v4l2-driver/">V4L2 camera driver</a>那一篇的 Pi 4 接 IMX219，原封不動跑，STREAMON 會得到 <code>EPIPE</code>，因為它少了下表第一列那一步。補上之後，同一串呼叫在 kernel 這一側是這樣：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>程式做的事</th><th>vb2 和 driver 做什麼</th></tr></thead>
+      <tbody>
+        <tr><td class="name">設 sensor 和 unicam 的 pad 格式（<code>media-ctl</code>，或 libcamera 代勞）</td><td>兩邊的 <code>set_fmt</code>，只存進 subdev state，不碰硬體</td></tr>
+        <tr><td class="name"><code>open("/dev/video0")</code></td><td><code>v4l2_fh_open</code>：只建一個 file handle，不開硬體、sensor 也不上電</td></tr>
+        <tr><td class="name"><code>VIDIOC_QUERYCAP</code></td><td>回傳 <code>device_caps</code>，裡面有 <code>V4L2_CAP_IO_MC</code>，告訴程式格式要另外在 media 圖上設</td></tr>
+        <tr><td class="name"><code>VIDIOC_S_FMT</code></td><td>只算出 <code>bytesperline</code>、<code>sizeimage</code>，記在 video device</td></tr>
+        <tr><td class="name"><code>VIDIOC_REQBUFS</code></td><td><code>queue_setup</code> 決定每塊多大，vb2 逐塊配置記憶體。第一個成功要到 buffer 的 fd 成為佇列的擁有者，別的 fd 再要 buffer 或 QBUF 會得到 <code>EBUSY</code></td></tr>
+        <tr><td class="name"><code>VIDIOC_QUERYBUF</code> 加 <code>mmap</code></td><td>vb2 用 <code>dma_mmap_attrs()</code> 把同一塊實體記憶體映射進程式的位址空間</td></tr>
+        <tr><td class="name"><code>VIDIOC_QBUF</code></td><td><code>buf_prepare</code> 檢查大小；串流中直接 <code>buf_queue</code> 接到 <code>dma_queue</code>，串流前先留在 vb2</td></tr>
+        <tr><td class="name"><code>VIDIOC_STREAMON</code></td><td>補交先前的 buffer，呼叫 <code>start_streaming</code>：檢查 pipeline（<code>EPIPE</code> 在這裡），設好接收端，再叫 sensor 上電、經 I²C 寫 mode 和 control、MODE_SELECT = 1</td></tr>
+        <tr><td class="name"><code>poll</code>、<code>VIDIOC_DQBUF</code></td><td>在 vb2 的等待佇列上睡著；中斷處理程式裡的 <code>vb2_buffer_done</code> 把它叫醒，交出 outgoing 最前面那塊</td></tr>
+        <tr><td class="name"><code>VIDIOC_STREAMOFF</code></td><td><code>stop_streaming</code>：先停 sensor 和接收端，再把手上的 buffer 全部以 <code>ERROR</code> 還回去</td></tr>
+        <tr><td class="name"><code>close(fd)</code></td><td>這個 fd 是佇列的擁有者時，串流中就先做 STREAMOFF 那一套，再放掉 buffer。程式還沒 munmap 的話，記憶體等 munmap 之後才真的釋放</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>所以在這種 media controller 風格的平台上，一般的應用程式不會自己下這一串 ioctl，而是交給 libcamera，或透過它的 GStreamer 元件 <code>libcamerasrc</code>。libcamera 知道每個平台的圖長什麼樣、每顆 sensor 有哪些 mode 和 control 延遲，替程式設好每個 pad、選好 buffer 數，再做上面的輪轉。直接下 V4L2 ioctl，主要是寫 libcamera 這一層的人、寫 driver 的人，以及除錯的時候。</p>
+  </section>
+
+  <section class="prose">
+    <h2>自己看</h2>
+    <p><code>v4l2-ctl</code> 內建了同一套 streaming 迴圈，可以直接看 DQBUF 拿到的欄位（裝置編號依系統而定）：</p>
+<pre class="code"><span class="c"># 能力：Device Caps 裡應該有 Video Capture 和 Streaming，沒有 Read/Write</span>
+v4l2-ctl -d /dev/video0 --info
+
+<span class="c"># 用 4 塊 MMAP buffer 抓 100 張，每次 DQBUF 印出 index、seq、bytesused、ts</span>
+<span class="c"># --stream-show-delta-now 多印 timestamp 到現在隔多久，也就是上面算的延遲</span>
+v4l2-ctl -d /dev/video0 --stream-mmap=4 --stream-count=100 --verbose --stream-show-delta-now</pre>
+    <p>輸出每一行是一次 DQBUF，seq 不連續時，行尾會多出 <code>dropped: n</code>，這就是 v4l2-ctl 用 sequence 相減算出來的。把 <code>--stream-mmap</code> 改成 2，再讓機器忙一點（例如同時跑一個吃滿 CPU 的程式），比較容易看到它出現。</p>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>讀 <code>/dev/video0</code> 不是複製資料，是交換 buffer：程式用 REQBUFS 和 mmap 拿到幾塊和 driver 共用的記憶體，QBUF 把空的交出去，DQBUF 把寫好的拿回來，拿回來的只是 index 和 sequence、timestamp 這些欄位。driver 沒有空 buffer 時，sensor 不會等，那張 frame 就丟了，sequence 的缺號會告訴你。buffer 數量只能吸收偶爾的延遲；程式平均比 frame rate 慢時，多的 buffer 只會讓畫面更舊。</p>
+    <p>這一頁只用了單一 plane 的 API。NV12M 這種每個 plane 分開放的格式要用 <code>_MPLANE</code> 系列，每個 plane 各自 <code>mmap</code>。這裡也沒有談 <code>VIDIOC_CREATE_BUFS</code>（串流中再加 buffer）、request API，以及 libcamera 內部怎麼同時操作 sensor、ISP 好幾個 video node。系列的下一篇講除錯：vb2 在 QBUF 和交還 buffer 的地方都有 tracepoint，用 ftrace 可以直接看到這一篇模擬的 buffer 輪轉在真實系統上的樣子。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+
+  <p class="foot">來源：Linux kernel 文件 Media Infrastructure userspace API 的 Streaming I/O (Memory Mapping)、Read/Write、Buffers（struct v4l2_buffer、buffer flags）、VIDIOC_REQBUFS、VIDIOC_QUERYBUF、VIDIOC_QBUF/VIDIOC_DQBUF、VIDIOC_STREAMON/VIDIOC_STREAMOFF、V4L2 poll()，以及附錄的 Video Capture Example（capture.c）；<code>drivers/media/common/videobuf2/videobuf2-core.c</code>、<code>videobuf2-v4l2.c</code>、<code>include/media/videobuf2-core.h</code>；<code>drivers/media/usb/uvc/uvc_driver.c</code>、<code>uvc_queue.c</code>、<code>uvc_video.c</code>；<code>drivers/media/platform/broadcom/bcm2835-unicam.c</code>；v4l-utils 的 <code>utils/v4l2-ctl/v4l2-ctl-streaming.cpp</code>。以 Linux v7.3 為準。</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const T = 33, READOUT = 25, SIZE = 614400, BPL = 1280, POLL_MS = 2000;
+const hex = v => '0x' + v.toString(16);
+const ADDR = i => hex(0x7f3c2a1d2000 - i * 0x96000);
+const OFFSET = i => hex(i << 15);
+
+const SCENES = [
+  { key: 'ok', label: '跟得上', proc: () => 8, until: 4 * T,
+    intro: '程式每張處理 8 ms，比 frame 間隔 33 ms 短得多。' },
+  { key: 'jit', label: '偶爾卡一下', proc: s => (s === 1 ? 95 : 8), until: 6 * T,
+    intro: '平常每張 8 ms，但第 1 張處理了 95 ms（例如存檔時碰上磁碟忙）。換 buffer 數看看掉不掉 frame。' },
+  { key: 'slow', label: '一直太慢', proc: () => 50, until: 12 * T,
+    intro: '每張都要處理 50 ms，比 frame 間隔 33 ms 長。看延遲怎麼變大，以及換 buffer 數有沒有用。' },
+  { key: 'leak', label: '漏了 QBUF', proc: () => 6, fail: true,
+    intro: 'process 每次都回傳錯誤，程式直接 continue，跳過了 QBUF 那一行。' },
+];
+const COUNTS = [2, 3, 4];
+const state = { scene: 'ok', n: 4, trace: [], k: 0 };
+
+function program(sc, n) {
+  const p16 = sc.fail
+    ? 'if (process(start[buf.index], buf.bytesused) < 0) continue   // 失敗就跳回迴圈開頭'
+    : 'process(start[buf.index], buf.bytesused)';
+  return [
+    'fd = open("/dev/video0", O_RDWR | O_NONBLOCK)',
+    'ioctl(fd, VIDIOC_QUERYCAP, &cap)        // 確認能 capture、支援 streaming',
+    'fmt = { 640, 480, YUYV }',
+    'ioctl(fd, VIDIOC_S_FMT, &fmt)           // 回填 bytesperline、sizeimage',
+    `req = { count = ${n}, memory = MMAP }`,
+    'ioctl(fd, VIDIOC_REQBUFS, &req)         // req.count 改成實際配到的數量',
+    'for i = 0 .. req.count-1',
+    '    ioctl(fd, VIDIOC_QUERYBUF, &b[i])   // 拿到 length 和 m.offset',
+    '    start[i] = mmap(b[i].length, MAP_SHARED, fd, b[i].m.offset)',
+    'for i = 0 .. req.count-1',
+    '    ioctl(fd, VIDIOC_QBUF, &b[i])       // 空 buffer 交給 driver',
+    'ioctl(fd, VIDIOC_STREAMON, &type)',
+    'while running',
+    '    poll(fd, POLLIN, 2000 ms)           // 等 outgoing 有東西',
+    '    ioctl(fd, VIDIOC_DQBUF, &buf)       // 拿回一塊寫好的',
+    '    ' + p16,
+    '    ioctl(fd, VIDIOC_QBUF, &buf)        // 用完還給 driver',
+    'ioctl(fd, VIDIOC_STREAMOFF, &type)      // 兩條佇列清空',
+    'for i: munmap(start[i]);  close(fd)',
+  ];
+}
+
+// Build the whole run as a list of snapshots. Driver events (frame start / end) and program events are merged by time;
+// at equal times the driver goes first.
+function simulate(sc, n) {
+  const trace = [];
+  const W = {
+    t: null, app: '還沒開始', fd: '—', caps: '—', fmt: '—', req: '—', maps: [],
+    bufs: [], inQ: [], outQ: [], fill: null, frames: [], got: [], last: null, held: null,
+  };
+  const snap = (lines, say, moved = []) => trace.push({
+    lines, say, moved,
+    t: W.t, app: W.app, fd: W.fd, caps: W.caps, fmt: W.fmt, req: W.req, maps: W.maps.slice(),
+    bufs: W.bufs.map(b => ({ ...b })), inQ: W.inQ.slice(), outQ: W.outQ.slice(), fill: W.fill,
+    frames: W.frames.map(f => ({ ...f })), got: W.got.slice(), last: W.last && { ...W.last }, held: W.held,
+  });
+
+  snap([], `按「下一步」開始。${sc.intro}左邊是程式，中間是每一塊 buffer 現在在誰手上，右邊是程式自己看得到的東西。`);
+
+  W.fd = '3'; W.app = '執行 ioctl';
+  snap([1], 'open 回傳 fd 3。<code>O_RDWR</code> 是必要的，後面的 ioctl 和可寫的 mmap 都需要它。capture.c 另外加了 <code>O_NONBLOCK</code>：沒有寫好的 buffer 時，DQBUF 會立刻回 EAGAIN，而不是睡著，等待交給 poll 去做。');
+  W.caps = 'VIDEO_CAPTURE | STREAMING';
+  snap([2], 'driver 是 uvcvideo。能力只有 VIDEO_CAPTURE 和 STREAMING，沒有 READWRITE：這個裝置不能用 read()，只能走 streaming。');
+  W.fmt = '640×480 YUYV，bytesperline 1280，sizeimage 614400';
+  snap([3, 4], 'S_FMT 是協商：driver 接受 640×480 YUYV，回填 bytesperline = 1280（每個 pixel 2 bytes）、sizeimage = 614400。要求的值做不到時，driver 會改成最接近的值，所以後面一律用回填的數字。');
+  W.req = String(n);
+  for (let i = 0; i < n; i++) W.bufs.push({ loc: 'app', seq: null, mapped: false });
+  snap([5, 6], `要 ${n} 塊，driver 在 kernel 裡配了 ${n} 塊，每塊 614400 bytes，req.count 回填 ${n}。這些 buffer 還沒對應進程式的位址空間，也不在任何佇列裡，算在程式這一邊（虛線）。`, W.bufs.map((_, i) => i));
+  for (let i = 0; i < n; i++) {
+    W.bufs[i].mapped = true;
+    W.maps.push(`start[${i}] = ${ADDR(i)}，m.offset = ${OFFSET(i)}`);
+    snap([8, 9], i === 0
+      ? `QUERYBUF 回報 B0 的 length = 614400、m.offset = ${OFFSET(0)}。m.offset 不是檔案裡的位置，而是 vb2 給這塊 buffer 編的代號，mmap 把它原樣交回 kernel，kernel 才知道要對應哪一塊。對應完，start[0] 和 driver 寫入的是同一塊實體記憶體。`
+      : `B${i} 的 m.offset 是 ${OFFSET(i)}：vb2 把 index 左移 15 bit 當代號。mmap 之後 start[${i}] 指向它。`, [i]);
+  }
+  for (let i = 0; i < n; i++) {
+    W.bufs[i].loc = 'in'; W.inQ.push(i);
+    snap([11], i === 0
+      ? 'B0 交給 driver，進 incoming 佇列。從現在到 DQBUF 拿回來之前，這塊記憶體歸 driver 管，程式不能讀寫。'
+      : `B${i} 也進 incoming，排在後面。`, [i]);
+  }
+  W.t = 0;
+  snap([12], 'STREAMON：開始串流。sensor 從 t = 0 起每 33 ms 開始送一張 frame，每張大約 25 ms 送完，剩下的是兩張之間的空檔。');
+
+  let app = 'poll', procUntil = 0, pollStart = 0, k = 0, firstFill = true, stalledDrops = 0;
+  const sleepPoll = (lines, say) => { app = 'poll'; pollStart = W.t; W.app = '睡在 poll'; snap(lines, say); };
+  sleepPoll([14], 'poll：outgoing 是空的，程式睡著，等 driver 放進寫好的 buffer。最多等 2 秒。');
+
+  const dropFrame = kk => { W.frames.push({ k: kk, st: 'drop' }); };
+  for (let guard = 0; guard < 500; guard++) {
+    const fs = k * T;
+    const fe = W.fill !== null ? W.frames[W.frames.length - 1].k * T + READOUT : Infinity;
+    const at = app === 'proc' ? procUntil : app === 'ready' ? W.t : Infinity;
+    const stalled = app === 'poll' && !W.inQ.length && W.fill === null && !W.outQ.length;
+    if (stalled && stalledDrops >= 2) {
+      const end = pollStart + POLL_MS;
+      let more = 0;
+      while (k * T <= end) { dropFrame(k); k++; more++; }
+      W.t = end; W.app = 'poll 逾時';
+      const total = W.frames.filter(f => f.st === 'drop').length;
+      snap([14], `之後每一張都一樣丟掉，outgoing 永遠是空的。poll 等滿 2 秒，逾時回傳 0，這段時間又丟了 ${more} 張，總共丟了 ${total} 張。capture.c 碰到這種情況會印出 <code>select timeout</code> 後結束。<span class="warn">從外面看像是相機沒反應，其實是 ${n} 塊 buffer 全被程式拿走沒還。</span>`);
+      break;
+    }
+    const next = Math.min(fs, fe, at);
+    W.t = next;
+    if (fe === next) {
+      const f = W.frames[W.frames.length - 1], i = W.fill;
+      f.st = 'out'; W.bufs[i].loc = 'out'; W.bufs[i].seq = f.k; W.outQ.push(i); W.fill = null;
+      if (app === 'poll') {
+        app = 'ready'; W.app = 'poll 回來';
+        snap([14], `第 ${f.k} 張送完，B${i} 移到 outgoing，flags 從 QUEUED 變成 DONE。睡在 poll 的程式被叫醒，poll 回傳 POLLIN。`, [i]);
+      } else {
+        snap(null, `第 ${f.k} 張送完，B${i} 移到 outgoing，等程式來拿。程式還在忙，不知道這件事。`, [i]);
+      }
+      continue;
+    }
+    if (fs === next) {
+      if (W.inQ.length) {
+        const i = W.inQ.shift();
+        W.fill = i; W.bufs[i].loc = 'fill'; W.bufs[i].seq = k;
+        W.frames.push({ k, st: 'fill', b: i });
+        snap(app === 'proc' ? [16] : app === 'poll' ? [14] : null, firstFill
+          ? `第 ${k} 張開始送。driver 從 incoming 最前面拿出 B${i}，開始往裡面填。timestamp 記在這一刻：第一個 byte 到達的時間。`
+          : `第 ${k} 張開始送，driver 拿 incoming 最前面的 B${i} 來填。`, [i]);
+        firstFill = false;
+      } else {
+        dropFrame(k);
+        if (stalled) stalledDrops++;
+        const where = W.outQ.length
+          ? `每一塊不是在程式手上，就是在 outgoing 等程式來拿`
+          : `${n} 塊 buffer 全在程式手上`;
+        snap(app === 'proc' ? [16] : app === 'poll' ? [14] : null, `第 ${k} 張開始送，但 incoming 是空的：${where}。driver 沒地方寫，這張只能丟掉。<span class="warn">sequence 照樣用掉 ${k} 這個號碼，程式之後會看到缺號。</span>`);
+      }
+      k++;
+      continue;
+    }
+    if (app === 'ready') {
+      const i = W.outQ.shift(), b = W.bufs[i], seq = b.seq;
+      b.loc = 'app'; W.held = i;
+      W.frames.find(f => f.k === seq).st = 'got';
+      const prev = W.got.length ? W.got[W.got.length - 1] : null;
+      W.got.push(seq);
+      W.last = { index: i, seq, ts: seq * T, lat: W.t - seq * T };
+      W.app = '執行 DQBUF';
+      let say = `DQBUF 拿到 outgoing 最前面的 B${i}：index ${i}、sequence ${seq}、bytesused 614400、timestamp ${seq * T} ms。這張是 ${W.t - seq * T} ms 前開始拍的。`;
+      if (prev !== null && seq - prev > 1) {
+        const miss = [];
+        for (let s = prev + 1; s < seq; s++) miss.push(s);
+        say += `<span class="warn">上一張是 ${prev}，這張是 ${seq}：中間的 ${miss.join('、')} 丟了 ${miss.length} 張。</span>`;
+      } else if (W.outQ.length) {
+        say += `<span class="note">outgoing 裡還排著 ${W.outQ.map(j => 'B' + j).join('、')}，都是更新的 frame，但程式要按順序一張張拿。</span>`;
+      }
+      snap([15], say, [i]);
+      const p = sc.proc(seq);
+      app = 'proc'; procUntil = W.t + p; W.app = `處理 B${i}，到 t = ${procUntil} ms`;
+      snap([16], p > T
+        ? `開始處理 B${i}，這一張要 ${p} ms，比 frame 間隔 33 ms 還長。sensor 不會等，driver 照樣用 incoming 裡剩下的 buffer 接下一張。`
+        : `開始處理 B${i}，要 ${p} ms。這段時間 driver 照樣用 incoming 裡剩下的 buffer 接下一張。`);
+      continue;
+    }
+    if (app === 'proc') {
+      const i = W.held;
+      if (sc.fail) {
+        W.held = null; W.app = 'continue';
+        const left = W.bufs.filter(b => b.loc !== 'app').length;
+        snap([16], `process 回傳錯誤，程式 continue 回到迴圈開頭，QBUF 被跳過。<span class="warn">B${i} 留在程式手上，driver 再也拿不到它，現在 driver 那邊只剩 ${left} 塊。</span>`);
+      } else {
+        W.bufs[i].loc = 'in'; W.inQ.push(i); W.held = null; W.app = '執行 QBUF';
+        snap([17], `處理完，QBUF 把 B${i} 還給 driver，排到 incoming 最後面。`, [i]);
+      }
+      if (sc.until && W.t >= sc.until) break;
+      if (W.outQ.length) {
+        app = 'ready'; W.app = 'poll 立刻回來';
+        snap([14], `poll：outgoing 裡已經有 ${W.outQ.map(j => 'B' + j).join('、')} 在等，poll 立刻回來，不用睡。`);
+      } else {
+        sleepPoll([14], 'poll：outgoing 是空的，睡著等下一張。');
+      }
+      continue;
+    }
+  }
+
+  // STREAMOFF: everything back to the program; frames still being filled or waiting in outgoing are lost.
+  const lost = [];
+  W.frames.forEach(f => { if (f.st === 'out' || f.st === 'fill') { lost.push(f.k); f.st = 'lost'; } });
+  const moved = W.bufs.map((b, i) => (b.loc !== 'app' ? i : -1)).filter(i => i >= 0);
+  W.bufs.forEach(b => { b.loc = 'app'; });
+  W.inQ = []; W.outQ = []; W.fill = null; W.app = '執行 STREAMOFF';
+  const stop = sc.fail ? '程式放棄等待，開始收尾。' : '假設這時 running 變成 false，程式離開迴圈。';
+  snap([18], `${stop}STREAMOFF 停掉串流，incoming 和 outgoing 都清空，所有 buffer 回到程式這邊。` + (lost.length
+    ? `<span class="warn">第 ${lost.join('、')} 張已經送出但程式還沒拿，就這樣丟了。</span>` : ''), moved);
+  W.bufs = []; W.maps = []; W.fd = '—'; W.app = '結束';
+  snap([19], 'munmap 解除每一塊的對應，close 之後 driver 把 buffer 的記憶體釋放。');
+  return trace;
+}
+
+const LANES = [
+  { loc: 'app', name: '程式手上', fl: 'QUEUED、DONE 都沒設', arrow: '↓ QBUF' },
+  { loc: 'in', name: 'incoming 佇列', fl: 'QUEUED', arrow: '↓ 下一張 frame 開始，driver 取最前面一塊' },
+  { loc: 'fill', name: 'driver 填寫中', fl: 'QUEUED', arrow: '↓ 這張 frame 送完' },
+  { loc: 'out', name: 'outgoing 佇列', fl: 'DONE', arrow: '↓ DQBUF，回到最上面「程式手上」' },
+];
+
+function chip(s, i) {
+  const b = s.bufs[i];
+  const cls = ['chip'];
+  if (s.moved.includes(i)) cls.push('chg');
+  if (!b.mapped) cls.push('unmapped');
+  let sub = '空';
+  if (!b.mapped) sub = '未 mmap';
+  else if (b.loc === 'fill') sub = `填 #${b.seq}`;
+  else if (b.loc === 'out') sub = `#${b.seq}`;
+  else if (b.loc === 'app' && s.held === i) sub = `#${b.seq}`;
+  else if (b.loc === 'app' && b.seq !== null) sub = `#${b.seq} 舊`;
+  return `<span class="${cls.join(' ')}">B${i}<small>${sub}</small></span>`;
+}
+
+function renderLanes(s) {
+  const order = { app: s.bufs.map((b, i) => (b.loc === 'app' ? i : -1)).filter(i => i >= 0), in: s.inQ, fill: s.fill === null ? [] : [s.fill], out: s.outQ };
+  $('lanes').innerHTML = LANES.map(l => {
+    const ids = order[l.loc];
+    const body = ids.length ? ids.map(i => chip(s, i)).join('') : '<span class="none">空</span>';
+    return `<div class="lane"><div class="lh"><span>${l.name}</span><span class="fl">${l.fl}</span></div><div class="chips">${body}</div></div><div class="lane-arrow">${l.arrow}</div>`;
+  }).join('');
+}
+
+function renderFrames(s) {
+  const fs = s.frames.slice(-12);
+  if (!fs.length) { $('frames').innerHTML = '<span class="none">還沒開始串流</span>'; return; }
+  const label = { fill: f => `B${f.b}`, out: () => '等拿', got: () => '拿到', drop: () => '丟', lost: () => '清掉' };
+  $('frames').innerHTML = fs.map(f => `<span class="fr ${f.st}">#${f.k}<small>${label[f.st](f)}</small></span>`).join('');
+}
+
+function gotHtml(got) {
+  if (!got.length) return '—';
+  const tail = got.slice(-10);
+  const out = tail.map((s, j) => {
+    const prev = j ? tail[j - 1] : (got.length > tail.length ? got[got.length - tail.length - 1] : null);
+    return (prev !== null && s - prev > 1 ? '<span class="gap">⋯</span> ' : '') + s;
+  });
+  return (got.length > tail.length ? '⋯ ' : '') + out.join(' ');
+}
+
+function varsOf(s) {
+  const drops = s.frames.filter(f => f.st === 'drop').length;
+  const rows = [
+    ['時間', s.t === null ? '—（還沒 STREAMON）' : `t = ${s.t} ms`],
+    ['程式', s.app],
+    ['fd', s.fd],
+    ['cap', s.caps],
+    ['格式', s.fmt],
+    ['req.count', s.req],
+  ];
+  s.maps.forEach((m, i) => rows.push([i ? '' : 'mmap', m]));
+  rows.push(['上次 DQBUF', s.last ? `index ${s.last.index}、sequence ${s.last.seq}、timestamp ${s.last.ts} ms` : '—']);
+  rows.push(['延遲', s.last ? `${s.last.lat} ms` : '—']);
+  rows.push(['拿到的 seq', gotHtml(s.got)]);
+  rows.push(['frame 統計', s.t === null ? '—' : `送出 ${s.frames.length}、拿到 ${s.got.length}、丟掉 ${drops}`]);
+  return rows;
+}
+
+function render() {
+  const sc = SCENES.find(x => x.key === state.scene);
+  const s = state.trace[state.k], prev = state.k ? state.trace[state.k - 1] : null;
+  const lines = program(sc, state.n);
+  $('pseudo').innerHTML = lines.map((ln, j) => {
+    const n = j + 1, on = s.lines && s.lines.includes(n);
+    const text = ln.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    return `<span class="pl${on ? ' on' : ''}">${String(n).padEnd(4)}${text}</span>`;
+  }).join('');
+  renderLanes(s);
+  renderFrames(s);
+  const pv = prev ? new Map(varsOf(prev).map(([k, v], j) => [k + j, v])) : new Map();
+  $('vars').innerHTML = varsOf(s).map(([k, v], j) => {
+    const chg = prev && pv.has(k + j) && pv.get(k + j) !== v && v !== '—';
+    return `<dt>${k}</dt><dd${chg ? ' class="chg"' : ''}>${v}</dd>`;
+  }).join('');
+  $('say').innerHTML = s.say;
+}
+
+const stepper = site.stepper(document.querySelector('[data-stepper]'), { onChange: k => { state.k = k; render(); } });
+
+function rebuild() {
+  const sc = SCENES.find(x => x.key === state.scene);
+  state.trace = simulate(sc, state.n);
+  state.k = 0;
+  document.querySelectorAll('#scenes button').forEach(b => b.classList.toggle('chosen', b.dataset.key === state.scene));
+  document.querySelectorAll('#counts button').forEach(b => b.classList.toggle('chosen', +b.dataset.n === state.n));
+  stepper.setTotal(state.trace.length - 1);
+  stepper.set(0);
+}
+
+SCENES.forEach(sc => {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = sc.label; b.dataset.key = sc.key;
+  b.addEventListener('click', () => { state.scene = sc.key; rebuild(); });
+  $('scenes').appendChild(b);
+});
+COUNTS.forEach(n => {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = n + ' 塊'; b.dataset.n = n;
+  b.addEventListener('click', () => { state.n = n; rebuild(); });
+  $('counts').appendChild(b);
+});
+rebuild();
+</script>
+</body>
+</html>

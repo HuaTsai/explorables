@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Linux kernel 怎麼運作</title>
-<meta name="description" content="從一般程式碰得到的地方一路往下看 Linux kernel，走到能自己寫 driver：system call、行程、虛擬記憶體、排程、中斷、鎖、DMA、device tree、kernel module、I2C/SPI 與 V4L2 driver、除錯。以 Linux v7.3 為準，arm64 為主、x86-64 對照。">
+<meta name="description" content="從一般程式碰得到的地方一路往下看 Linux kernel，走到能自己寫 driver：system call、行程、虛擬記憶體、排程、中斷、鎖、DMA、device tree、kernel module、I2C/SPI 與 V4L2 driver、V4L2 影像格式、程式端的 V4L2 串流、除錯。以 Linux v7.3 為準，arm64 為主、x86-64 對照。">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
 <link rel="stylesheet" href="../assets/site.css">
 <script src="../assets/site.js"></script>
@@ -28,7 +28,7 @@ a.entry:hover h2 { text-decoration: underline; text-decoration-thickness: 2px; t
   <header>
     <a class="back" href="../">← Explorables</a>
     <h1><span class="mono">Linux kernel</span> 怎麼運作</h1>
-    <p class="lead">從一般程式碰得到的地方一路往下看 kernel，走到能自己寫 driver。前四篇站在程式這一側，看 kernel 怎麼替程式做事；中間三篇是寫 kernel 程式碼前的基本功：中斷、鎖、記憶體配置；後六篇是 driver 和實務：硬體怎麼被找到、怎麼編譯 kernel、寫 module、I2C／SPI 和 camera driver、除錯。每篇跟著一件具體的事走一趟，不從名詞清單開始。</p>
+    <p class="lead">從一般程式碰得到的地方一路往下看 kernel，走到能自己寫 driver。前四篇站在程式這一側，看 kernel 怎麼替程式做事；中間三篇是寫 kernel 程式碼前的基本功：中斷、鎖、記憶體配置；後八篇是 driver 和實務：硬體怎麼被找到、怎麼編譯 kernel、寫 module、I2C／SPI 和 camera driver、影像格式的名字、程式怎麼從相機拿影像、除錯。每篇跟著一件具體的事走一趟，不從名詞清單開始。</p>
     <p class="read-progress" data-read-progress></p>
   </header>
   <section class="prose">
@@ -129,12 +129,28 @@ a.entry:hover h2 { text-decoration: underline; text-decoration-thickness: 2px; t
       </div>
     </li>
     <li>
-      <div class="entry todo">
+      <a class="entry" href="v4l2-driver/">
         <div class="text">
-          <h2>V4L2 camera driver <span class="badge outline">待寫</span></h2>
-          <p>一張影像從 sensor 到 <code>/dev/video0</code>：sensor subdev、videobuf2、media controller，接上站內的<a href="../v4l2-formats/">V4L2 影像格式</a>那一頁。</p>
+          <h2>V4L2 camera driver</h2>
+          <p>一張影像從 sensor 到 <code>/dev/video0</code>：sensor 和接收端兩個 driver 怎麼靠 device tree 和 v4l2-async 接上、每個 pad 的格式怎麼對齊、videobuf2 和 driver 怎麼分工，以及中斷裡怎麼交還 buffer。</p>
         </div>
-      </div>
+      </a>
+    </li>
+    <li>
+      <a class="entry" href="v4l2-formats/">
+        <div class="text">
+          <h2>V4L2 影像格式名稱怎麼讀</h2>
+          <p>同一份影像的三套名字：CSI-2 線上的 Data Type、pad 之間的 media bus code、記憶體裡的 fourcc。選一個格式，看它每個 bit 怎麼排、一行和一張 frame 要幾個 byte。</p>
+        </div>
+      </a>
+    </li>
+    <li>
+      <a class="entry" href="v4l2-capture/">
+        <div class="text">
+          <h2>從 /dev/video0 讀影像</h2>
+          <p>回到程式這一側：REQBUFS、mmap、QBUF、DQBUF 怎麼讓幾塊 buffer 在程式和 driver 之間輪轉，程式太慢時 frame 怎麼被丟掉、延遲怎麼變長，以及在 Raspberry Pi 上每個呼叫在 kernel 裡做什麼。</p>
+        </div>
+      </a>
     </li>
     <li>
       <div class="entry todo">

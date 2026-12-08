@@ -1,0 +1,976 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V4L2 camera driver</title>
+<meta name="description" content="一顆 sensor 接到 SoC 上，影像和設定在硬體上各走哪條路，為什麼背後是兩個互不認識的 driver：sensor subdev、bridge 的 video device、media controller 的圖。開機時兩邊怎麼靠 device tree 找到彼此，格式怎麼在每個 pad 對齊，曝光這類 control 怎麼寫進 sensor，串流時 driver 怎麼在中斷裡把 buffer 交還給 videobuf2。以 Linux v7.3 的 imx219 和 bcm2835-unicam 為例。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
+<style>
+/* Layout: one reading column. Step-by-step workbench: scenario presets, the stepper, then three panels: the two
+   drivers' pseudocode (current lines marked), the media graph with each pad's format and the /dev nodes that exist,
+   and a state panel: during boot, who is probing and who is waiting for whom; during streaming, where each buffer
+   is (vb2 lists, dma_queue, next / cur, done_list), the frames the sensor sent, and the receiver's registers. */
+table.cmp { min-width: 36rem; }
+
+/* Static hardware diagram: the data path (thick, ink) and the control path (thin, --ctl). */
+.hw { --ctl: light-dark(#3b5bab, #8fa8f0); margin: 1.25rem 0; overflow-x: auto; }
+.hw svg { display: block; width: 100%; min-width: 48rem; height: auto; font-family: var(--font-body); }
+.hw text { fill: var(--ink); font-size: 13px; text-anchor: middle; dominant-baseline: middle; }
+.hw .area { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.hw .sub { fill: none; stroke: var(--line); stroke-dasharray: 4 3; }
+.hw .t-area { fill: var(--muted); font-size: 12px; font-weight: 700; text-anchor: start; }
+.hw .blk { fill: var(--surface); stroke: var(--ink); }
+.hw .blk.c { stroke: var(--ctl); }
+.hw .data { stroke: var(--ink); stroke-width: 2.5; fill: none; }
+.hw .ctrl { stroke: var(--ctl); stroke-width: 1.5; fill: none; }
+.hw .irq { stroke-dasharray: 4 3; }
+.hw .t-wire { fill: var(--muted); font-size: 11.5px; }
+.hw .t-ctl { fill: var(--ctl); font-size: 11.5px; }
+.hw .ah-d { fill: var(--ink); }
+.hw .ah-c { fill: var(--ctl); }
+
+.work.drv { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); grid-template-areas: "code graph" "code state"; align-items: start; }
+.work.drv > .p-code { grid-area: code; }
+.work.drv > .p-graph { grid-area: graph; }
+.work.drv > .p-state { grid-area: state; }
+@media (max-width: 980px) { .bench .work.drv { grid-template-areas: "code" "graph" "state"; } }
+.work.drv .pseudo .pl { white-space: pre-wrap; padding-left: calc(0.3rem + 4ch); text-indent: -4ch; }
+
+.graph { display: flex; flex-direction: column; gap: 0.15rem; padding: 0.6rem 0.75rem; font-size: 0.78rem; }
+.ent { border: 1px solid var(--line); border-radius: 3px; padding: 0.25rem 0.5rem; background: var(--bg); min-width: 0; }
+.ent .en { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; font-weight: 700; }
+.ent .en small { font-family: var(--font-mono); font-size: 0.64rem; font-weight: 400; color: var(--muted); white-space: nowrap; }
+.ent .pd { display: flex; justify-content: space-between; gap: 0.5rem; font-size: 0.7rem; color: var(--muted); }
+.ent .pd b { font-family: var(--font-mono); font-weight: 600; color: var(--ink); padding: 0 0.25rem; border-radius: 3px; overflow-wrap: anywhere; text-align: right; }
+.ent .pd.chg b { background: var(--hit-soft); }
+.ent .pd.bad b { color: var(--miss); background: var(--miss-soft); }
+.ent.ghost { border-style: dashed; color: var(--muted); }
+.ent.ghost .pd b { color: var(--muted); }
+.ent.alone { border-style: dashed; }
+.ent.fail { border-color: var(--miss); border-style: dashed; color: var(--miss); }
+.ent.chg { border-color: var(--hit); background: var(--hit-soft); }
+.ent.dim { opacity: 0.55; }
+.lk { font-family: var(--font-mono); font-size: 0.64rem; color: var(--muted); padding: 0.05rem 0 0.05rem 0.7rem; border-radius: 3px; }
+.lk.none { opacity: 0.35; }
+.lk.ok { color: var(--ink); }
+.lk.chg { color: var(--hit); font-weight: 600; }
+.lk.bad { color: var(--miss); font-weight: 600; }
+.vrow { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 0.4rem; }
+.devs { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; padding: 0.5rem 0.75rem; }
+.devs .none { font-size: 0.75rem; color: var(--muted); }
+.dev { font-family: var(--font-mono); font-size: 0.7rem; padding: 0 0.35rem; border: 1px solid var(--line); border-radius: 3px; background: var(--bg); }
+.dev.chg { border-color: var(--hit); background: var(--hit-soft); }
+
+.lanes { display: flex; flex-direction: column; gap: 0.25rem; padding: 0.6rem 0.75rem; }
+.lane { border: 1px solid var(--line); border-radius: 3px; padding: 0.25rem 0.5rem; }
+.lane .lh { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; font-size: 0.75rem; font-weight: 700; }
+.lane .fl { font-family: var(--font-mono); font-size: 0.62rem; font-weight: 400; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; min-height: 1.9rem; margin-top: 0.15rem; }
+.chips .none { font-size: 0.72rem; color: var(--muted); }
+.chips .none.warn { color: var(--miss); }
+.chip { display: inline-flex; flex-direction: column; align-items: center; min-width: 2.6rem; padding: 0.05rem 0.35rem; border: 1px solid var(--line); border-radius: 3px; background: var(--bg); font-family: var(--font-mono); font-size: 0.76rem; font-weight: 600; line-height: 1.3; }
+.chip small { font-size: 0.6rem; font-weight: 400; color: var(--muted); white-space: nowrap; }
+.chip.chg { border-color: var(--hit); background: var(--hit-soft); }
+
+.frames { display: flex; flex-wrap: wrap; gap: 0.25rem; padding: 0.6rem 0.75rem; }
+.frames .none { font-size: 0.75rem; color: var(--muted); }
+.fr { min-width: 2.3rem; padding: 0.05rem 0.25rem; border: 1px solid var(--line); border-radius: 3px; text-align: center; font-family: var(--font-mono); font-size: 0.7rem; line-height: 1.35; }
+.fr small { display: block; font-size: 0.6rem; color: var(--muted); }
+.fr.fill { background: var(--mark); border-color: var(--ink); }
+.fr.got { background: var(--hit-soft); border-color: var(--hit); }
+.fr.drop, .fr.lost { background: var(--miss-soft); border-color: var(--miss); }
+
+.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.25rem 0.6rem; margin: 0; padding: 0.6rem 0.75rem; align-items: baseline; }
+.kv dt { color: var(--muted); font-size: 0.75rem; line-height: 1.6; }
+.kv dd { margin: 0; padding: 0 0.3rem; border-radius: 3px; font-family: var(--font-mono); font-size: 0.74rem; line-height: 1.6; overflow-wrap: anywhere; }
+.kv dd.chg { background: var(--hit-soft); }
+.kv dd.bad { color: var(--miss); }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← Linux kernel 怎麼運作</a>
+    <h1><span class="mono">V4L2</span> camera driver</h1>
+    <p class="lead">把 Camera Module v2 接上 Raspberry Pi 4，開機後會多出 <code>/dev/video0</code>。它背後沒有一個叫「相機 driver」的檔案，而是兩個互不認識的 driver：Sony IMX219 的 driver 只會用 I²C 讀寫 sensor 的暫存器，Broadcom 接收端 unicam 的 driver 只管把 CSI-2 送來的資料用 DMA 寫進記憶體。這一篇看 V4L2 怎麼把它們接成一條 <span class="term" data-def="影像從 sensor 流進記憶體途中經過的一串硬體元件：sensor、接收端，有的還有 ISP。V4L2 把每個元件寫成一個 subdev 或 video device，元件之間用 link 連起來，整串就是 /dev/media0 描述的那張圖。">pipeline</span>：開機時兩邊怎麼找到彼此、格式怎麼在每一段對齊，以及串流時 driver 怎麼在中斷裡把一塊塊 buffer 交回去。</p>
+  </header>
+
+  <section class="prose">
+    <h2>相機 driver 為什麼拆成好幾個</h2>
+    <p>嵌入式系統上的相機至少是兩顆晶片。sensor 在相機模組上，由 Sony、OmniVision、onsemi 這些廠商做，用<strong>兩組線</strong>接到主板：</p>
+    <ul>
+      <li>一組 I²C 給 CPU 讀寫它的暫存器（解析度、曝光、開始送）</li>
+      <li>一組 <span class="term" data-def="MIPI CSI-2。手機和嵌入式相機最常用的高速序列介面，影像切成封包，在 1 到 4 條差動訊號線上傳。">CSI-2</span> 把影像送出來</li>
+    </ul>
+    <p>接收 CSI-2 的那一端在 SoC 裡面，是 SoC 廠商自己設計的電路，每一家的設計和名字都不一樣：</p>
+    <ul>
+      <li>Raspberry Pi 4：SoC 是 Broadcom 的 <span class="term" data-def="Raspberry Pi 4 用的 SoC，Broadcom 製。四核 Cortex-A72 CPU、接收相機資料的 unicam、I²C 控制器都在這一顆晶片裡。">BCM2711</span>，接收端是其中一塊叫 <span class="term" data-def="Broadcom SoC 裡接收相機資料的電路，可以收 CSI-2 或較舊的 CCP2，拆完封包後用自己的 DMA 寫進記憶體。從最早的 BCM2835 沿用到 BCM2711，所以 driver 名稱是 bcm2835-unicam。">unicam</span> 的電路</li>
+      <li>TI <span class="term" data-def="TI 的車用 SoC 系列，例如 TDA4VM，晶片代號 J721E。有兩組 CSI-2 接收端，常接 serializer、deserializer 帶多顆相機。">TDA4</span>：拆成三塊，<span class="term" data-def="MIPI 定義的實體層，負責把差動訊號線上的電壓變成 bit。CSI-2 是跑在 D-PHY 上的封包協定，兩者是上下兩層。">D-PHY</span>、<span class="term" data-def="做晶片設計工具和電路 IP 的公司。TDA4 的 CSI-2 控制器是 TI 向 Cadence 買來的現成設計。">Cadence</span> 的 CSI-2 控制器，以及 TI 自己寫記憶體用的 <span class="term" data-def="TI 包在 Cadence 控制器外面的一層電路，按 virtual channel 和 data type 把資料分流，經 DMA 寫進記憶體。TI 的手冊叫它 SHIM。">wrapper</span></li>
+      <li>NVIDIA <span class="term" data-def="NVIDIA 的嵌入式模組系列，例如 Nano、Xavier、Orin，上面是 NVIDIA 自家的 Tegra SoC。">Jetson</span>：拆成 <span class="term" data-def="Jetson SoC 裡的 CSI-2 接收器：接 D-PHY 的訊號，拆開封包，把資料交給 VI。">NVCSI</span> 和 <span class="term" data-def="video input。Jetson SoC 裡把 NVCSI 交來的資料寫進記憶體的單元。">VI</span> 兩塊</li>
+    </ul>
+    <p>同一顆 IMX219 可以接到上面任何一種 SoC 上。如果每一種組合都寫一個完整的 driver，N 顆 sensor 乘上 M 種 SoC 就是 N × M 份重複的程式碼。Linux 的做法是照晶片拆：<a href="https://elixir.bootlin.com/linux/v7.3/source/drivers/media/i2c/imx219.c"><code>drivers/media/i2c/imx219.c</code></a> 只認識 IMX219 的暫存器，<a href="https://elixir.bootlin.com/linux/v7.3/source/drivers/media/platform/broadcom/bcm2835-unicam.c"><code>drivers/media/platform/broadcom/bcm2835-unicam.c</code></a> 只認識 unicam 的暫存器，兩邊之間的協定由 <span class="term" data-def="Video for Linux 2。kernel 處理相機、擷取卡、編解碼器的框架：定義 /dev/videoN 的 ioctl、元件之間的介面、buffer 管理，driver 只要填函式表。">V4L2</span> 規定。換一顆 sensor 只要換 sensor driver，unicam 那份一行都不用改。<span class="sn">imx219.c 開頭的註解就寫著它的 device tree 處理和 regulator、GPIO 控制是從 imx214 的 driver 拿來的。sensor driver 彼此長得很像，新 driver 常常從現有的改。</span></p>
+    <p>USB 攝影機不用拆。它的 sensor 和影像處理都由攝影機自己的韌體管，kernel 只看到一個講 <span class="term" data-def="USB Video Class。USB 規格裡規定攝影機怎麼回報支援的解析度和格式、怎麼傳影像的標準。照它做的攝影機不用各自寫 driver，Linux 用同一個 uvcvideo 驅動所有這類攝影機。">UVC</span> 協定的 USB 裝置，所以 uvcvideo 一個 driver 就做完了。拆成好幾個 driver 是 SoC 直接接 sensor 才有的事，也就是車用、機器人和手機的情況。</p>
+    <p>兩種形式差在影像處理放在哪裡。UVC 相機裡除了 sensor，還有一顆控制晶片和韌體，自動曝光、白平衡、把 RAW 轉成 YUV、壓縮都在相機裡做完，對外只講 UVC。SoC 直接接 sensor 時，相機裡只剩 sensor，送出的是 RAW，處理全在 SoC 的 ISP 和軟體裡。</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th>USB 攝影機（UVC）</th><th>SoC 直接接 sensor（CSI-2）</th></tr></thead>
+      <tbody>
+        <tr><td class="name">相機送出什麼</td><td>處理好的 YUV，或壓縮過的 MJPEG、H.264</td><td>RAW，每個像素只有一種顏色</td></tr>
+        <tr><td class="name">kernel driver</td><td>uvcvideo 一個，所有 UVC 相機共用</td><td>每顆 sensor 一個、每種接收端一個，靠 V4L2 接起來</td></tr>
+        <tr><td class="name">頻寬</td><td>USB 2.0 是 480 Mbit/s，1080p30 的 YUV 就要約 1 Gbit/s，只能壓縮；USB 3 才夠送未壓縮的</td><td>每條 lane 每秒數 Gbit，2 條 lane 就夠送 1080p30 的 RAW10（約 0.6 Gbit/s）</td></tr>
+        <tr><td class="name">能控制到多細</td><td>UVC 規定的那幾個 control，細節由韌體決定</td><td>sensor 的每個暫存器都碰得到，曝光可以精確到列，RAW 可以自己處理</td></tr>
+        <tr><td class="name">多相機同步</td><td>每顆各跑各的，USB 傳輸也有排程延遲，很難對齊到同一刻</td><td>很多 sensor 有外部觸發或同步腳，可以用硬體讓多顆同時曝光</td></tr>
+        <tr><td class="name">線長</td><td>USB 2.0 約 5 公尺</td><td>CSI-2 只有幾十公分；車用要拉遠，就在中間加 serializer 和 deserializer，走同軸線</td></tr>
+        <tr><td class="name">成本和開發</td><td>相機比較貴，但插上就能用</td><td>相機便宜，ISP 已經在 SoC 上；要寫 device tree、sensor driver，還要調 ISP 參數</td></tr>
+        <tr><td class="name">常見用途</td><td>電腦視訊、原型、少量產品</td><td>手機、車用、機器人，量產或需要 RAW、多相機同步的場合</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h2>一張 frame 在硬體上怎麼走</h2>
+    <p>看 driver 的物件之前，先把硬體上的兩條路分清楚：影像從 sensor 流進記憶體的那條，和 CPU 設定硬體的那條。後面每一節的 driver 程式碼，都是在其中一條路上做事。</p>
+  </section>
+
+  <div class="hw">
+    <svg viewBox="0 0 900 250" role="img" aria-label="硬體圖。影像路徑：IMX219 的像素陣列、ADC、CSI-2 送出端，經 CSI-2 線到 SoC 裡 unicam 的拆封包、FIFO、DMA，寫進 DDR。控制路徑：CPU 用 MMIO 寫 unicam 的暫存器和 I²C 控制器，I²C 控制器經 I²C 線讀寫 sensor 的暫存器；unicam 用中斷通知 CPU。">
+      <defs>
+        <marker id="hw-ah-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="ah-d" d="M0,0 L10,5 L0,10 z"/></marker>
+        <marker id="hw-ah-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah-c" d="M0,0 L10,5 L0,10 z"/></marker>
+      </defs>
+      <rect class="area" x="8" y="24" width="318" height="210" rx="6"/>
+      <text class="t-area" x="20" y="42">相機模組：IMX219</text>
+      <rect class="blk" x="20" y="76" width="86" height="40" rx="3"/><text x="63" y="96">像素陣列</text>
+      <rect class="blk" x="124" y="76" width="86" height="40" rx="3"/><text x="167" y="96">ADC</text>
+      <rect class="blk" x="228" y="76" width="86" height="40" rx="3"/><text x="271" y="96">CSI-2 送出</text>
+      <line class="data" x1="106" y1="96" x2="123" y2="96" marker-end="url(#hw-ah-d)"/>
+      <line class="data" x1="210" y1="96" x2="227" y2="96" marker-end="url(#hw-ah-d)"/>
+      <text class="t-ctl" x="167" y="146">↑ 解析度、曝光、何時開始送，都由暫存器決定</text>
+      <rect class="blk c" x="20" y="170" width="294" height="40" rx="3"/><text x="167" y="190">暫存器組（I²C 位址 0x10）</text>
+
+      <line class="data" x1="314" y1="96" x2="451" y2="96" marker-end="url(#hw-ah-d)"/>
+      <text class="t-wire" x="372" y="84">CSI-2</text>
+      <text class="t-wire" x="372" y="109">2 對差動線</text>
+      <line class="ctrl" x1="451" y1="190" x2="315" y2="190" marker-start="url(#hw-ah-c)" marker-end="url(#hw-ah-c)"/>
+      <text class="t-ctl" x="372" y="178">I²C：SDA、SCL</text>
+
+      <rect class="area" x="430" y="24" width="360" height="210" rx="6"/>
+      <text class="t-area" x="442" y="42">SoC：BCM2711</text>
+      <rect class="sub" x="442" y="52" width="336" height="76" rx="4"/>
+      <text class="t-area" x="452" y="66">unicam：CSI-2 接收端</text>
+      <rect class="blk" x="452" y="78" width="96" height="36" rx="3"/><text x="500" y="96">拆封包</text>
+      <rect class="blk" x="566" y="78" width="96" height="36" rx="3"/><text x="614" y="96">FIFO</text>
+      <rect class="blk" x="680" y="78" width="96" height="36" rx="3"/><text x="728" y="96">DMA</text>
+      <line class="data" x1="548" y1="96" x2="565" y2="96" marker-end="url(#hw-ah-d)"/>
+      <line class="data" x1="662" y1="96" x2="679" y2="96" marker-end="url(#hw-ah-d)"/>
+      <rect class="blk c" x="452" y="170" width="120" height="40" rx="3"/><text x="512" y="190">I²C 控制器</text>
+      <rect class="blk c" x="658" y="170" width="120" height="40" rx="3"/><text x="718" y="190">CPU</text>
+      <line class="ctrl" x1="658" y1="190" x2="573" y2="190" marker-end="url(#hw-ah-c)"/>
+      <text class="t-ctl" x="615" y="178">MMIO</text>
+      <line class="ctrl" x1="700" y1="170" x2="700" y2="129" marker-end="url(#hw-ah-c)"/>
+      <text class="t-ctl" x="694" y="150" style="text-anchor: end">MMIO</text>
+      <line class="ctrl irq" x1="744" y1="129" x2="744" y2="169" marker-end="url(#hw-ah-c)"/>
+      <text class="t-ctl" x="750" y="150" style="text-anchor: start">中斷</text>
+
+      <line class="data" x1="776" y1="96" x2="811" y2="96" marker-end="url(#hw-ah-d)"/>
+      <rect class="blk" x="812" y="70" width="80" height="52" rx="3"/>
+      <text x="852" y="88">DDR</text>
+      <text class="t-wire" x="852" y="107">buffer</text>
+    </svg>
+  </div>
+
+  <section class="prose">
+    <p><strong>影像那條路（黑色粗線）。</strong>sensor 曝光之後，由時序電路一列一列讀出像素陣列，ADC 把每個像素轉成 10 bit 的數字，CSI-2 送出端把一列包成一個長封包送上線，一張 frame 的頭尾各有一個 frame start、frame end 短封包。unicam 收下封包、拆開，先放進內部的小 FIFO，再由它自己的 <span class="term" data-def="direct memory access。硬體自己把資料搬進記憶體，不經過 CPU。這裡的 DMA 引擎在 SoC 的 unicam 裡，不在相機上。">DMA</span> 寫進 DDR。unicam 看到 frame start 和 frame end 時各發一次中斷，這就是後面中斷處理程式的那兩個分支。</p>
+    <p></p>
+    <ul>
+      <li><strong>DMA 在接收端。</strong>sensor 不知道任何記憶體位址，只會照時序把資料一直送出去，而 unicam 的 driver 決定資料寫進哪塊 buffer</li>
+      <li><strong>整條路上沒有地方存一整張 frame。</strong>IMX219 沒有 frame buffer：像素陣列讀出一列就清掉一列，資料一邊讀出一邊送走。unicam 的 FIFO 也只夠撐很短的時間。<span class="sn">原始碼註解說 unicam 要求 VPU 時脈至少 250 MHz，否則輸入 FIFO 會溢位、影像會壞掉。FIFO 連時脈稍慢都撐不住，更不可能存一整張。</span>所以輪到要寫的時候沒有空 buffer，這張只能丟掉，sensor 不會停下來等。</li>
+    </ul>
+    <p><strong>控制那條路（藍色細線）。</strong>unicam 的暫存器直接對應在 CPU 的實體位址上，這叫 <span class="term" data-def="memory-mapped I/O。裝置的暫存器對應到 CPU 的實體位址上，CPU 用一般的 load、store 指令讀寫它們。">MMIO</span>：後面 device tree 範例裡的 <code>reg = &lt;0x7e801000 0x800&gt;</code> 就是那段位址。driver 把它 ioremap 之後，對它做一次記憶體寫入就是寫一個暫存器，不到一微秒就完成。sensor 的暫存器不在 CPU 的位址空間裡，MODE_SELECT 的 <code>0x0100</code> 是 IMX219 自己的編號。要寫它，CPU 先用 MMIO 設定 SoC 上的 I²C 控制器，控制器再把「裝置 0x10、暫存器 0x0100、值 1」這幾個 byte 一個 bit 一個 bit 送上 I²C 線，一次寫入要一百到幾百微秒。</p>
+    <p>這個差別決定了程式碼能寫在哪裡。等 I²C 傳完的期間，呼叫的 task 會睡著，所以 sensor 的暫存器只能在可以睡的地方寫：probe、設定 control、開始和停止串流，都跑在某個程式的 system call 或 kernel thread 裡。中斷處理程式不能睡，unicam 的中斷處理程式只碰自己的 MMIO 暫存器，從不碰 sensor。</p>
+    <p>其他接法的分工不一樣。USB 攝影機的資料，是由電腦這邊的 USB 主控制器 DMA 進記憶體，uvcvideo 再用 CPU 複製進 vb2 的 buffer。PCIe 擷取卡則是卡上自己有 DMA 引擎，經 PCIe 直接寫主機的記憶體。SoC 直接接 sensor 時，相機只負責送，寫記憶體的是 SoC 上的接收端。</p>
+  </section>
+
+  <section class="prose">
+    <h2>V4L2 名詞介紹</h2>
+    <p>下面四種結構加一種 driver 的角色，後面每一節都會用到。</p>
+    <ul>
+      <li><strong>V4L2 Sub-device</strong>（<code>struct v4l2_subdev</code>）
+        <ul>
+          <li>是什麼：pipeline 裡資料流過、不落地的一段，例如 sensor、CSI-2 接收端、serializer。</li>
+          <li>做什麼：別的 driver 透過它的函式表設格式、叫它開始送。它有自己的 <span class="term" data-def="V4L2 的一個可調參數，例如曝光、增益、翻轉。有 ID、範圍、step 和目前的值，由框架統一管理，driver 只負責寫進硬體。">control</span>，設定存在 <span class="term" data-def="struct v4l2_subdev_state。subdev 目前的設定：每個 pad 的格式和裁切，有 streams 時還有 routing 表。set_fmt 只寫進這裡，開始串流時 driver 才照它寫硬體。">subdev state</span> 裡。</li>
+          <li>節點：<code>/dev/v4l-subdevN</code>，只用來做設定，資料不經過它。</li>
+          <li>範例：IMX219 整顆是一個；unicam 收 CSI-2、拆封包、決定資料往哪個出口送的那一半也是一個。</li>
+        </ul>
+      </li>
+      <li><strong>Video Device</strong>（<code>struct video_device</code>）
+        <ul>
+          <li>是什麼：讀出或者寫進資料的出入口，記憶體是使用者空間排進來的 buffer。</li>
+          <li>做什麼：掛著一條 <span class="term" data-def="struct vb2_queue，由 videobuf2 管理。負責配置 buffer、mmap、QBUF 和 DQBUF 的佇列，以及讓 DQBUF 睡著等資料。">buffer 佇列</span>，使用者空間在這裡要 buffer、排 buffer、下 STREAMON。它的格式描述資料在記憶體裡怎麼排。</li>
+          <li>節點：<code>/dev/videoN</code>。</li>
+          <li>範例：unicam 的兩個 DMA 出口，影像和 metadata 各一個。<span class="sn">ISP 讀 RAW、寫出 YUV，兩頭都碰記憶體，所以 ISP 的 driver 通常兩種都有：讀進來的口、寫出去的口、參數和統計各是一個 video device，中間不落地的處理級是 subdev。</span></li>
+        </ul>
+      </li>
+      <li><strong>V4L2 Device</strong>（<code>struct v4l2_device</code>）
+        <ul>
+          <li>是什麼：一整套硬體的總管。每個 subdev 都登記在它底下，每個 video device 也指回它。</li>
+          <li>這個例子：一個，unicam 建。</li>
+          <li>節點：沒有。</li>
+        </ul>
+      </li>
+      <li><strong>Media Controller</strong>（<code>struct media_device</code>）
+        <ul>
+          <li>是什麼：把整套元件畫成一張圖。這套畫圖的機制叫 <span class="term" data-def="kernel 的 media 框架，把一套硬體的元件和元件之間的資料路徑畫成一張圖，讓使用者空間查詢和設定。不限於 V4L2。">media controller</span>。</li>
+          <li>圖怎麼來：<code>v4l2_device</code> 的 <code>mdev</code> 指向它之後，每個 subdev 和 video device 註冊時自動變成圖上的一個 <span class="term" data-def="media controller 圖上的一個節點。每個 subdev 和 video device 都內嵌一個 struct media_entity。">entity</span>。entity 有幾個 <span class="term" data-def="entity 的接口。source pad 送資料出去，sink pad 收資料進來。用「entity 名稱:編號」稱呼，例如 unicam:1。每個 pad 有自己的格式。">pad</span>，pad 之間用 <span class="term" data-def="從一個 source pad 連到一個 sink pad 的邊，表示資料從這裡流到那裡。可以標成 ENABLED（有在用）和 IMMUTABLE（不能改）。">link</span> 連起來，資料沿著 link 流。</li>
+          <li>節點：<code>/dev/mediaN</code>，用 <code>media-ctl</code> 讀這張圖、設每個 pad 的格式。</li>
+        </ul>
+      </li>
+      <li><strong>Bridge Driver</strong>（一種角色，不是結構）
+        <ul>
+          <li>是什麼：握有 video device、負責把資料寫進記憶體的那個 driver。它建 <code>v4l2_device</code>、<code>media_device</code> 和 video device，再把別的 driver 交出來的 subdev 收進來。</li>
+          <li>這個例子：unicam 是 bridge driver。imx219 是 subdev driver，只交出一個 subdev，不建任何節點，也不知道自己接在誰後面。<span class="sn">bridge driver 也常叫 receiver driver 或 platform driver。TI TDA4 上的 bridge driver 是 j721e-csi2rx，中間的 cdns-csi2rx 和 serializer、deserializer 都是 subdev driver。</span></li>
+        </ul>
+      </li>
+    </ul>
+    <p><strong>在程式裡。</strong>框架的結構不是另外配置的，而是內嵌在 driver 自己的結構裡。sensor driver 只內嵌一個 subdev，bridge driver 四種都有：</p>
+<pre class="code"><span class="c">// imx219.c：sensor driver，只有一個 subdev</span>
+struct imx219 {
+    struct v4l2_subdev       sd;            <span class="c">// subdev</span>
+    struct media_pad         pad;           <span class="c">// 它唯一的 pad</span>
+    struct v4l2_ctrl_handler ctrl_handler;  <span class="c">// 曝光、增益這些 control</span>
+    ...                                     <span class="c">// regulator、clock、reset GPIO</span>
+};
+
+<span class="c">// bcm2835-unicam.c：bridge driver，四種都在它手上</span>
+struct unicam_device {
+    struct v4l2_device         v4l2_dev;    <span class="c">// 總管</span>
+    struct media_device        mdev;        <span class="c">// 整張圖，/dev/media0</span>
+    struct v4l2_async_notifier notifier;    <span class="c">// 等 sensor 到齊的清單</span>
+    struct {
+        struct v4l2_subdev sd;              <span class="c">// unicam 自己的 subdev</span>
+        struct media_pad   pads[3];
+    } subdev;
+    struct unicam_node {
+        struct video_device video_dev;      <span class="c">// /dev/video0、/dev/video1</span>
+        struct vb2_queue    buffer_queue;   <span class="c">// buffer 佇列</span>
+        ...
+    } node[2];
+};</pre>
+    <p>框架呼叫 driver 時，傳進來的是內嵌那一塊的指標，例如 <code>&amp;imx219-&gt;sd</code>；driver 再用 <code>container_of()</code> 從它算回整個 <code>struct imx219</code>。</p>
+    <p><strong>在檔案系統裡。</strong>Pi 4 接 IMX219 開機後，多出五個節點：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>裝置節點</th><th>代表什麼</th><th>誰建立的</th><th>拿來做什麼</th></tr></thead>
+      <tbody>
+        <tr><td class="name"><code>/dev/media0</code></td><td>整條 pipeline 的圖</td><td>unicam</td><td><code>media-ctl</code> 查有哪些元件、怎麼連，設每個 pad 的格式</td></tr>
+        <tr><td class="name"><code>/dev/video0</code></td><td>unicam-image：影像寫進記憶體的出口</td><td>unicam</td><td>REQBUFS、QBUF、DQBUF、STREAMON，程式這一側怎麼用，是後面<a href="../v4l2-capture/">從 /dev/video0 讀影像</a>那一篇的主題</td></tr>
+        <tr><td class="name"><code>/dev/video1</code></td><td>unicam-embedded：sensor 附帶送的 metadata</td><td>unicam</td><td>這一頁不用</td></tr>
+        <tr><td class="name"><code>/dev/v4l-subdev1</code></td><td>imx219 這個元件</td><td>unicam（替它建）</td><td>曝光、增益這些 control，pad 的格式</td></tr>
+        <tr><td class="name"><code>/dev/v4l-subdev0</code></td><td>unicam 這個元件</td><td>unicam</td><td>pad 的格式</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>五個節點裡，sensor driver 自己一個都沒建，其他全是 unicam 這個 bridge driver 建的，連 imx219 的 <code>/dev/v4l-subdev1</code> 也是 unicam 替它建的。</p>
+    <p>節點的編號照註冊順序，系統上還有別的 V4L2 裝置時會不同。要知道哪個節點是誰，看 sysfs 裡的名字：</p>
+<pre class="code">$ cat /sys/class/video4linux/{video0,video1,v4l-subdev0,v4l-subdev1}/name
+unicam-image
+unicam-embedded
+unicam
+imx219 10-0010</pre>
+  </section>
+
+  <section class="prose">
+    <h2>Pi 4 上的 media 圖</h2>
+    <p>圖本身很短：imx219 只有一個 pad 0，負責送；unicam 有三個 pad，pad 0 收、pad 1 送影像、pad 2 送 metadata；兩個 video device 各有一個收的 pad。三條 link 都是 ENABLED 加 IMMUTABLE，接死不能改。資料沿著 imx219:0 → unicam:0 → unicam:1 → <code>/dev/video0</code> 流過去。</p>
+    <p>這張圖不是畫好看的。後面會看到，STREAMON 時 kernel 會沿著 link 走一遍，檢查每條 link 兩端的格式對不對得上；開始串流的指令也是沿著同一條路，從 video device 一路傳到 sensor。接下來幾節照時間順序走：開機時兩個 driver 怎麼找到彼此，串流前怎麼設格式和 control，串流時 buffer 怎麼在 vb2 和 driver 之間交接。</p>
+  </section>
+
+  <section class="prose">
+    <h2>兩個 driver 怎麼找到彼此</h2>
+    <p>kernel 從 device tree 知道板子上有這兩個硬體。下面兩段節錄自 kernel 文件裡 unicam 和 IMX219 的 binding 範例：</p>
+<pre class="code"><span class="c">/* SoC 裡的接收端，platform device */</span>
+csi1: csi@7e801000 {
+    compatible = "brcm,bcm2835-unicam";
+    reg = &lt;0x7e801000 0x800&gt;, &lt;0x7e802004 0x4&gt;;
+    reg-names = "unicam", "cmi";
+    interrupts = &lt;GIC_SPI 103 IRQ_TYPE_LEVEL_HIGH&gt;;
+    brcm,num-data-lanes = &lt;2&gt;;
+    port {
+        <b>csi1_ep</b>: endpoint {
+            remote-endpoint = &lt;&amp;<b>imx219_0</b>&gt;;
+            bus-type = &lt;MEDIA_BUS_TYPE_CSI2_DPHY&gt;;
+            data-lanes = &lt;1 2&gt;;
+        };
+    };
+};
+
+<span class="c">/* 掛在某條 I²C bus 上的 sensor，位址 0x10 */</span>
+imx219: sensor@10 {
+    compatible = "sony,imx219";
+    reg = &lt;0x10&gt;;
+    VANA-supply = &lt;&amp;imx219_vana&gt;;   <span class="c">/* 2.8 V */</span>
+    VDIG-supply = &lt;&amp;imx219_vdig&gt;;   <span class="c">/* 1.8 V */</span>
+    VDDL-supply = &lt;&amp;imx219_vddl&gt;;   <span class="c">/* 1.2 V */</span>
+    port {
+        <b>imx219_0</b>: endpoint {
+            remote-endpoint = &lt;&amp;<b>csi1_ep</b>&gt;;
+            data-lanes = &lt;1 2&gt;;
+            link-frequencies = /bits/ 64 &lt;456000000&gt;;
+        };
+    };
+};</pre>
+    <p>兩個節點各自用 <code>compatible</code> 配到自己的 driver：<code>csi@7e801000</code> 變成一個 platform device，交給 unicam；<code>sensor@10</code> 變成那條 I²C bus 上的一個 i2c client，交給 imx219。配對怎麼發生是系列前面「kernel 怎麼知道有哪些硬體」那一篇的事。這裡要注意的是兩個 <span class="term" data-def="device tree 裡描述「這個裝置的這個接口接到哪裡」的節點，放在 port 底下。兩端的 endpoint 用 remote-endpoint 互相指向對方。">endpoint</span>：<code>remote-endpoint</code> 互相指向對方，這是 device tree 裡唯一說明「這顆 sensor 接在這個接收端上」的地方。<span class="sn">endpoint 不一定寫在板子的 .dts 裡。Raspberry Pi 的相機接口可以接不同的模組，所以 Raspberry Pi OS 用 overlay（<code>config.txt</code> 裡的 <code>dtoverlay=imx219</code>）在開機時把 sensor 節點和這兩個 endpoint 加進去。</span></p>
+    <p>麻煩在於兩個 driver 誰先 probe 沒有保證。它們是兩個 module，載入順序可能不同；sensor 的 regulator 或 clock 還沒準備好時，它的 probe 會回傳 <code>-EPROBE_DEFER</code>，晚一點再試。unicam 也不能直接呼叫 imx219 的函式：它根本不知道對面是 IMX219，只知道「我的 endpoint 對面有個東西」。</p>
+    <p>V4L2 用 <span class="term" data-def="v4l2-async。讓 bridge driver 和 subdev driver 不管誰先 probe 都能接上的機制：bridge 登記自己在等哪些 fwnode，subdev 登記自己是哪個 fwnode，兩邊都到齊時呼叫 bridge 的 bound 和 complete。">v4l2-async</span> 解決這件事。兩邊各做一件事：</p>
+    <ul>
+      <li><strong>sensor</strong>：probe 成功後呼叫 <code>v4l2_async_register_subdev_sensor()</code>，等於宣告「我是 device tree 裡這個節點，我準備好了」。</li>
+      <li><strong>bridge</strong>：probe 時讀自己的 endpoint，把 <code>remote-endpoint</code> 指的那個節點放進一個 <span class="term" data-def="v4l2_async_notifier。bridge driver 登記的等待清單，列出它要等的 subdev（用 device tree 節點辨認），以及到齊時要呼叫的 bound、complete。">notifier</span>，呼叫 <code>v4l2_async_nf_register()</code>，等於宣告「我在等這個節點」。</li>
+    </ul>
+    <p>v4l2-async 不管哪一邊先到，都會在第二個到的時候配對：把 sensor 的 subdev 收進 bridge 的 <code>v4l2_device</code>，呼叫 bridge 的 <code>bound</code>；等清單上的每一個都到齊，再呼叫 <code>complete</code>。unicam 在 <code>bound</code> 裡建 imx219:0 → unicam:0 那條 link，在 <code>complete</code> 裡才建 <code>/dev/video0</code>。</p>
+    <p>所以 <code>/dev/video0</code> 存不存在，本身就是一個診斷訊號：sensor 沒有 probe 成功（排線沒插好、I²C 位址寫錯、regulator 沒定義），<code>/dev/video0</code> 根本不會出現，而不是出現了但打不開。這時 <code>/dev/media0</code> 還在，因為它是 unicam 在 probe 時就建好的。</p>
+  </section>
+
+  <section class="prose">
+    <h2>格式：每個 pad 各設各的</h2>
+    <p>圖上的每個 pad 都有自己的格式：寬、高、<span class="term" data-def="media bus code，MEDIA_BUS_FMT_* 常數。描述資料在元件之間傳的時候長什麼樣子，例如 SRGGB10_1X10 是 Bayer RGGB 排列、每個像素 10 bit、每個時脈送一個像素。">media bus code</span> 和 field。sensor 的 pad 0 說「我會送出什麼」，unicam 的 pad 0 說「我準備收什麼」，unicam 的 pad 1 說「我要寫出什麼」，<code>/dev/video0</code> 則用 fourcc、<code>bytesperline</code>、<code>sizeimage</code> 描述資料在記憶體裡怎麼排。這幾套名字怎麼對應，是下一篇<a href="../v4l2-formats/">V4L2 影像格式名稱怎麼讀</a>的主題。</p>
+    <p>誰負責把這些格式設成一致？unicam 的 <code>device_caps</code> 裡有一個 <code>V4L2_CAP_IO_MC</code>，表示「這條 pipeline 由 media controller 設定」。對 <code>/dev/video0</code> 下 <code>VIDIOC_S_FMT</code> 只會改 video device 自己的格式，不會往前傳給 unicam 的 pad，更不會碰到 sensor。sensor 和 unicam 的 pad 要由使用者空間另外設：手動用 <code>media-ctl</code>，或交給 libcamera 這種相機函式庫去設。比較舊、比較簡單的 driver（像 uvcvideo）是另一種風格：只有一個 video device，<code>S_FMT</code> 由 driver 自己往下傳到硬體。兩種風格 kernel 文件都承認，差別在 pipeline 複雜到某個程度之後，driver 已經猜不出使用者要哪一種組合，例如要 sensor 先 binning 再裁切，還是直接裁切。</p>
+    <p>設定的錯誤要到 STREAMON 才會被抓到。<code>start_streaming</code> 一開始呼叫 <code>video_device_pipeline_start()</code>，它沿著 enabled 的 link 走一遍，對每一條 link 呼叫收那一端的 <code>link_validate</code>：</p>
+    <ul>
+      <li><strong>subdev 接 subdev</strong>（imx219:0 → unicam:0）：預設的 <code>v4l2_subdev_link_validate_default()</code> 要求寬、高、media bus code 完全相同，field 相同或收的那端是 NONE。</li>
+      <li><strong>subdev 接 video device</strong>（unicam:1 → <code>/dev/video0</code>）：unicam 自己的 <code>unicam_video_link_validate()</code> 要求寬、高、field 相同，而且 fourcc 必須是那個 media bus code 對應的格式。SRGGB10_1X10 對應的是 <code>pRAA</code>（packed）或 <code>RG10</code>（解開成 16 bit）。</li>
+    </ul>
+    <p>任何一條不過，STREAMON 就回傳 <code>EPIPE</code>（Broken pipe）。而三方的預設值本來就對不上：imx219 預設 3280×2464 SRGGB10_1X10，unicam 的 pad 預設 640×480 UYVY8_1X16，<code>/dev/video0</code> 預設 640×480 YUYV。所以什麼都不設就 STREAMON，一定失敗。dmesg 也不會告訴你原因，因為那些訊息都是 <code>dev_dbg</code>，預設不印。<span class="sn">要看是哪一條 link 的哪個欄位不合，可以打開 dynamic debug：<code>echo 'file v4l2-subdev.c +p' &gt; /sys/kernel/debug/dynamic_debug/control</code>，unicam 的那條換成 <code>file bcm2835-unicam.c</code>。再 STREAMON 一次，dmesg 會印出兩端的寬、高和 code。</span></p>
+  </section>
+
+  <section class="prose">
+    <h2>control：曝光怎麼寫進 sensor</h2>
+    <p>除了格式，sensor 還有一堆可以調的值：曝光、類比增益、數位增益、翻轉、測試圖樣、垂直和水平的 blanking。V4L2 把每一個叫做一個 <span class="term" data-def="V4L2 的一個可調參數，有 ID（例如 V4L2_CID_EXPOSURE）、型別、最小值、最大值、step 和預設值。由 v4l2_ctrl_handler 統一管理。">control</span>。sensor driver 在 probe 時建一個 <code>v4l2_ctrl_handler</code>，用 <code>v4l2_ctrl_new_std()</code> 把每個 control 的範圍和預設值登記進去，再提供一個 <code>s_ctrl</code> 回呼。列出 control、檢查範圍、記住目前的值都由框架做，driver 只負責「把這個值寫進硬體」。</p>
+    <p>這些 control 掛在 sensor 的 subdev 上，所以要對 <code>/dev/v4l-subdev1</code> 下，而不是 <code>/dev/video0</code>。unicam 的 video device 沒有自己的 control handler，對它列 control 什麼都列不出來。uvcvideo 那種只有一個 video device 的 driver 不同，所有 control 都掛在 <code>/dev/video0</code> 上。</p>
+    <p>下 <code>v4l2-ctl -d /dev/v4l-subdev1 -c exposure=1000</code> 時，ioctl 先經過框架的 <code>v4l2_s_ctrl()</code>：值先對齊 step、夾進最小值到最大值之間，超出範圍不會回錯誤，而是悄悄改成邊界值；新值和目前的值一樣，就直接返回，不呼叫 driver；control 被鎖住時回 <code>EBUSY</code>，例如 imx219 在開始串流時鎖住了兩個翻轉，串流中不能翻。都通過了，才帶著 handler 的 mutex 呼叫 driver 的 <code>s_ctrl</code>：</p>
+<pre class="code"><span class="c">// imx219.c 的 imx219_set_ctrl，節錄改寫</span>
+imx219_set_ctrl(ctrl)
+    if ctrl 是 VBLANK
+        exposure 的上限改成 height + vblank − 4
+    if sensor 不在串流中（pm_runtime_get_if_in_use 回傳 0）
+        return 0                        <span class="c">// 值已經存在 ctrl 裡，先不寫</span>
+    switch ctrl 的 ID
+        EXPOSURE:       經 I²C 寫 0x015a
+        ANALOGUE_GAIN:  經 I²C 寫 0x0157
+        VBLANK:         經 I²C 寫 0x0160 = height + vblank
+        ...
+    pm_runtime_put()</pre>
+    <p><strong>曝光的單位是列。</strong>sensor 是一列一列曝光、一列一列讀出的，曝光值說的是每一列從清空到讀出之間隔了幾列的時間。1080p30 的設定下一列約 18.9 µs，<code>exposure=1000</code> 就是約 18.9 ms。一張 frame 總共 height + vblank 列，曝光最多只能比它少 4 列，所以想曝光得更久，就得先把 VBLANK 加大，代價是 frame rate 下降。這就是 VBLANK 一改，driver 就要跟著改 exposure 上限的原因。</p>
+    <p><strong>sensor 沒上電時只記值，不寫暫存器。</strong>IMX219 平常是斷電的，只有串流期間才開。在那之外設 control，<code>pm_runtime_get_if_in_use()</code> 回傳 0，<code>s_ctrl</code> 什麼都不寫就返回，值只留在框架裡。等到開始串流，<code>enable_streams</code> 寫完 mode 的暫存器之後、把 MODE_SELECT 設成 1 之前，呼叫 <code>__v4l2_ctrl_handler_setup()</code>，框架對每一個 control 用目前的值再呼叫一次 <code>s_ctrl</code>，這時 sensor 已經上電，值才真的寫進去。寫新的 sensor driver 時，這兩半要成對：<code>s_ctrl</code> 少了上電檢查，會對著斷電的晶片寫 I²C，收不到 ACK；開始串流時少了 <code>__v4l2_ctrl_handler_setup()</code>，使用者在串流前設好的值會被悄悄丟掉。</p>
+    <p><strong>串流中改值，生效時間是延後的。</strong><code>s_ctrl</code> 回傳時，I²C 已經寫完，但 sensor 通常要等到下一張、甚至下兩張 frame 才套用新的曝光，而 kernel 不會告訴你是從哪一張開始。要讓自動曝光收斂得準，libcamera 這類函式庫會為每一顆 sensor 記下各個 control 延遲幾張。</p>
+  </section>
+
+  <section class="prose">
+    <h2>videobuf2 和 driver 怎麼分工</h2>
+    <p>buffer 的事幾乎都由 <span class="term" data-def="videobuf2，簡稱 vb2。V4L2 driver 共用的 buffer 管理程式碼：配置記憶體、mmap、QBUF／DQBUF 的佇列、等待和 poll。driver 只實作幾個回呼。">videobuf2</span> 做：配置記憶體、處理 mmap、QBUF 和 DQBUF 這兩個 ioctl、讓 DQBUF 睡著等、管 done_list。driver 只要填一張 <code>struct vb2_ops</code>，並且在硬體寫完一塊時呼叫 <code>vb2_buffer_done()</code>。unicam 填的是這五個：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>回呼</th><th>vb2 什麼時候呼叫</th><th>unicam 做什麼</th></tr></thead>
+      <tbody>
+        <tr><td class="name"><code>queue_setup</code></td><td>REQBUFS</td><td>回報一個 plane，大小是目前格式的 <code>sizeimage</code></td></tr>
+        <tr><td class="name"><code>buf_prepare</code></td><td>每次 QBUF，交給 driver 之前</td><td>確認 buffer 夠大，記下它的 DMA 位址</td></tr>
+        <tr><td class="name"><code>buf_queue</code></td><td>串流中的 QBUF；或 STREAMON 時，把先前排好的一塊塊交出去</td><td>接到自己的 <code>dma_queue</code> 尾端</td></tr>
+        <tr><td class="name"><code>start_streaming</code></td><td>STREAMON，而且已經排了至少 <code>min_queued_buffers</code> 塊（unicam 設 1）</td><td>檢查 pipeline，拿第一塊 buffer，啟動接收端和 sensor</td></tr>
+        <tr><td class="name"><code>stop_streaming</code></td><td>STREAMOFF，或程式關掉 fd</td><td>停 sensor 和接收端，手上所有 buffer 都還回去</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>每塊 buffer 在 vb2 裡有一個狀態，記著現在歸誰管：<code>DEQUEUED</code> 在程式手上；<code>QUEUED</code> 是 vb2 收下了但還沒交給 driver，只有 STREAMON 之前才會停在這裡；<code>ACTIVE</code> 是從 <code>buf_queue</code> 到 <code>vb2_buffer_done</code> 之間，歸 driver 管；<code>DONE</code> 或 <code>ERROR</code> 是放在 done_list 等程式來拿。後面<a href="../v4l2-capture/">從 /dev/video0 讀影像</a>那一篇會從程式的角度講 incoming 佇列、「driver 填寫中」和 outgoing 佇列：前兩者在 vb2 裡都是 <code>ACTIVE</code>，outgoing 佇列就是 done_list。</p>
+    <p>driver 要守的規則只有一條：<strong>經由 <code>buf_queue</code> 拿到的每一塊，都要剛好用 <code>vb2_buffer_done</code> 還一次。</strong>正常寫完用 <code>DONE</code>；<code>stop_streaming</code> 時手上還沒寫完的用 <code>ERROR</code>；<code>start_streaming</code> 失敗時用 <code>QUEUED</code>，讓 buffer 回到 STREAMON 之前的狀態。少還一塊，vb2 會印出 <code>driver bug: stop_streaming operation is leaving buffer 2 in active state</code> 這種警告，再自己強制收回。</p>
+    <p>還有一個並行的問題。<code>buf_queue</code> 跑在呼叫 QBUF 的那個程式的 ioctl 裡，中斷處理程式隨時可能在別顆 CPU、甚至同一顆 CPU 上插進來，兩邊都要動 <code>dma_queue</code>。unicam 用一個 spinlock 保護它：<code>buf_queue</code> 用 <code>spin_lock_irq</code>，在持有鎖的期間把這顆 CPU 的中斷關掉，否則中斷剛好在同一顆 CPU 上進來搶同一把鎖，就會永遠等不到；中斷處理程式裡用一般的 <code>spin_lock</code>。為什麼不能用 mutex，是系列前面「並行與鎖」那一篇的主題：中斷處理程式不能睡。</p>
+    <p>記憶體的配置也交給 vb2，driver 只選要哪一種。unicam 選 <code>vb2_dma_contig_memops</code>，因為它的 DMA 只吃一個起始位址和一個結束位址，buffer 在 DMA 看到的位址空間裡必須是連續的一整塊。</p>
+    <p>DMA 直接寫 DDR，不經過 CPU 的 cache，這會帶來一個問題：程式上一輪讀過這塊 buffer，cache 裡還留著上一張的像素；DMA 把新的一張寫進 DDR 之後，CPU 再讀，可能直接命中 cache，讀到舊的內容。有些硬體的匯流排會讓 cache 自動跟著 DMA 更新，x86 上的 PCIe 裝置通常是這樣，ARM 上在 device tree 標了 <code>dma-coherent</code> 的裝置也是，這時什麼都不用做。Pi 4 的 unicam 節點沒有這個標記，kernel 就當它不一致。這時 <code>vb2_dma_contig</code> 預設用 <code>dma_alloc_attrs()</code> 配置，得到的是不經 cache 的記憶體，程式 mmap 進來的也是。這保證讀到新資料，代價是 CPU 每次讀都要直接到 DRAM，在上面逐像素處理很慢。</p>
+    <p>vb2 其實有另一條路：buffer 照常經過 cache，每次 QBUF、DQBUF 時由 vb2 替這塊 buffer 做 cache 維護，程式在 REQBUFS 時帶 <code>V4L2_MEMORY_FLAG_NON_COHERENT</code> 就能要求。但 driver 要先把 <code>vb2_queue</code> 的 <code>allow_cache_hints</code> 打開，vb2 才接受這個旗標，而 v7.3 整棵原始碼樹裡沒有任何 driver 打開它。程式那一側該怎麼應對，見後面<a href="../v4l2-capture/">從 /dev/video0 讀影像</a>那一篇。DMA 位址、IOMMU 和 cache 維護的細節，是系列前面「kernel 裡的記憶體配置與 DMA」那一篇的主題。</p>
+  </section>
+
+  <section class="prose">
+    <h2>兩個 driver 寫成虛擬碼</h2>
+    <p>把兩個檔案的錯誤處理、metadata 那一路，以及前面講過的 control 拿掉，剩下這些。sensor 那邊只有三個入口，其餘都在 unicam：</p>
+<pre class="code"><span class="c">// imx219.c：sensor driver，掛在 I²C 上</span>
+1   probe(client)
+2       開電源：三組 regulator、24 MHz 的 xclk、reset GPIO
+3       讀暫存器 0x0000，不是 0x0219 就放棄
+4       初始化 subdev：一個 source pad，預設 3280×2464 SRGGB10_1X10
+5       v4l2_async_register_subdev_sensor()        // 登記：我在這裡
+6   set_fmt(pad 0)：挑最接近的 mode，只存進 subdev state
+7   enable_streams()：寫一串暫存器，最後 MODE_SELECT = 1
+<span class="c">// bcm2835-unicam.c：bridge driver，SoC 上的 CSI-2 接收端</span>
+8   probe(pdev)
+9       ioremap 暫存器，request_irq(unicam_isr)
+10      註冊 media_device（/dev/media0）和 v4l2_device
+11      自己的 subdev：pad 0 收，pad 1 送影像，pad 2 送 metadata
+12      讀 device tree 的 endpoint，登記 notifier：等對面那個 sensor
+13  bound(sensor)：建 link imx219:0 → unicam:0
+14  complete()：vb2_queue_init，video_register_device → /dev/video0、video1
+15  set_fmt(pad 0)：照抄到 pad 1，不往前傳
+16  s_fmt(/dev/video0)：只記在 video device，不往前傳
+17  queue_setup()：每塊 buffer 要 sizeimage bytes
+18  buf_queue(vb)：接到 dma_queue 尾端
+19  start_streaming()：pipeline_start，檢查每條 link 兩端的格式
+20      cur = next = dma_queue 第一塊，啟動接收端，叫 sensor enable_streams
+21  isr：frame start：cur 記 timestamp；next 換成 dma_queue 第一塊，沒有就指向 dummy
+22       frame end：vb2_buffer_done(cur, sequence)，cur = next，sequence++
+23  stop_streaming()：叫 sensor 停，dma_queue、cur、next 全部以 ERROR 還給 vb2</pre>
+    <p><strong>第 1–5 行：sensor 的 probe。</strong>先開電源：三組電壓、xclk 時脈（IMX219 只接受 24 MHz，頻率不對就直接放棄）、reset 腳。接著讀 chip ID 暫存器，確認 I²C 對面真的是一顆 IMX219。這一步是最常見的失敗點：排線沒插好時 I²C 收不到回應，probe 在這裡失敗，dmesg 會有一行 <code>failed to read chip id 219</code>。最後初始化 subdev 和它的 control，向 v4l2-async 登記。sensor driver 到此為止不知道誰會來接它，也沒有建任何裝置節點。<span class="sn">probe 裡還有一個奇怪的動作：把 MODE_SELECT 寫成 1 再寫回 0。原始碼註解說 IMX219 上電後不會自己讓 CSI-2 的線進入閒置狀態（LP-11），要先開始送一下再停，接收端才不會看到亂掉的訊號。</span></p>
+    <p><strong>第 6–7 行：sensor 的兩個操作。</strong><code>set_fmt</code> 從四種 mode（3280×2464、1920×1080、1640×1232、640×480）挑最接近要求的那個，算好裁切和 binning，只存進 subdev 的 state，不寫暫存器。真正寫暫存器是在 <code>enable_streams</code>：先寫一批所有 mode 共用的設定、lane 數、這個 mode 的視窗和輸出大小，套用使用者設過的 control（曝光、增益、翻轉），最後把 MODE_SELECT（0x0100）寫成 1，sensor 開始從 CSI-2 送 frame。sensor 平常是斷電的，由 runtime PM 在需要時才開，不用時一秒後自動關。</p>
+    <p><strong>第 8–14 行：unicam 的 probe 和 v4l2-async。</strong>unicam 先把自己的暫存器對應進 kernel 的位址空間、登記中斷處理程式，建好 <code>media_device</code> 和 <code>v4l2_device</code>，此時 <code>/dev/media0</code> 已經出現。再建自己的 subdev，讀 endpoint（CSI-2 D-PHY、2 條 lane），登記 notifier。sensor 到齊時 v4l2-async 呼叫 <code>bound</code>，unicam 建 sensor 到自己的 link；全部到齊再呼叫 <code>complete</code>，unicam 才初始化 vb2 的佇列，註冊兩個 video device 和兩個 subdev 節點。</p>
+    <p><strong>第 15–17 行：格式和 buffer 大小。</strong>unicam 不做格式轉換，所以 pad 0 設什麼，pad 1 就照抄。<code>/dev/video0</code> 的 <code>S_FMT</code> 只算出 <code>bytesperline</code> 和 <code>sizeimage</code> 存起來，REQBUFS 時 <code>queue_setup</code> 用這個 <code>sizeimage</code> 決定每塊 buffer 多大。</p>
+    <p><strong>第 18–20 行：開始串流。</strong>程式呼叫 STREAMON 之後，路線是這樣走的：vb2 的 <code>vb2_core_streamon</code> 把之前 QBUF 的 buffer 一塊塊用 <code>buf_queue</code> 交給 driver，再呼叫 <code>start_streaming</code>；unicam 先用 <code>video_device_pipeline_start</code> 檢查整條 pipeline，從 <code>dma_queue</code> 拿第一塊當 cur 和 next，然後呼叫 <code>v4l2_subdev_enable_streams</code>。這個呼叫先到 unicam 自己的 subdev，把接收端設好（lane 數、要收的 CSI-2 Data Type、第一塊 buffer 的 DMA 位址），再往前呼叫 sensor 的 <code>enable_streams</code>。順序是接收端先準備好，sensor 才開始送，第一個封包才不會掉在地上。</p>
+    <p><strong>第 21–22 行：中斷處理程式。</strong>接收端在每張 frame 的開頭和結尾各發一次中斷。frame start 時，cur 記下 timestamp，並且立刻替下一張排好 buffer；frame end 時把 cur 交給 vb2，把 next 升成 cur。為什麼要在一張剛開始時就排下一張，是下一節的主題。</p>
+    <p><strong>第 23 行：停止。</strong>先停 sensor 和接收端，再把三個地方（<code>dma_queue</code>、cur、next）的 buffer 全部以 <code>ERROR</code> 還給 vb2。順序反過來的話，硬體可能還在往一塊已經還回去的 buffer 寫。</p>
+  </section>
+
+  <section class="bench" aria-label="逐步執行">
+    <div class="row presets" id="scenes"><span class="lbl">情境</span></div>
+
+    <div class="row">
+      <div class="controls" data-stepper>
+        <button type="button" data-step="reset">重來</button>
+        <button type="button" data-step="prev">上一步</button>
+        <button type="button" data-step="next" class="primary">下一步</button>
+        <button type="button" data-step="play">播放</button>
+        <input type="range" min="0" max="0" value="0" aria-label="步驟">
+        <span class="count"></span>
+      </div>
+      <p class="hint">黃色是這一步執行的程式碼，以及正在寫的 frame；綠色是這一步新出現或移動過的東西；紫色是丟掉的 frame、對不上的格式和失敗的 probe。串流情境用 4 塊 buffer、1920×1080 RAW10、30 fps：每 33.3 ms 開始一張，大約 20.4 ms 送完。<code>/dev/v4l-subdevN</code> 的編號照註冊順序，系統上還有別的 V4L2 裝置時會不同。</p>
+    </div>
+
+    <div class="row work drv">
+      <div class="panel p-code">
+        <div class="panel-head"><span>兩個 driver</span></div>
+        <pre class="pseudo" id="pseudo"></pre>
+      </div>
+      <div class="panel p-graph">
+        <div class="panel-head"><span>media 圖</span><span class="sub">每個 pad 的格式</span></div>
+        <div class="graph" id="graph"></div>
+        <div class="panel-head"><span>裝置節點</span></div>
+        <div class="devs" id="devs"></div>
+      </div>
+      <div class="panel p-state" id="state"></div>
+    </div>
+
+    <div class="row"><p class="say" id="say" aria-live="polite"></p></div>
+  </section>
+
+  <section class="prose">
+    <h2>為什麼要提早一張排好 buffer</h2>
+    <p>unicam 的 DMA 只有一組「起始位址、結束位址」暫存器。硬體在每張 frame 開始的那一刻讀走這組值，這一整張就寫到那裡；frame 進行中改暫存器，影響的是下一張。所以 driver 必須在第 k 張開始之後、結束之前，把第 k + 1 張的位址寫好。原始碼的註解也解釋了為什麼不在 frame end 才換：那時下一張可能已經開始，硬體已經讀走舊的值，換了也沒用。</p>
+    <p>這帶來三個結果，在 workbench 的「程式太慢」裡都看得到：</p>
+    <ul>
+      <li><strong>丟 frame 的決定提早一張。</strong>frame start 時 <code>dma_queue</code> 是空的，driver 只能把暫存器指向 <span class="term" data-def="unicam 在 probe 時配置的一頁記憶體，沒有 buffer 可用時讓 DMA 寫進去，內容直接丟掉。接收端不能暫停，資料總得有地方放。">dummy buffer</span>。接收端停不下來，資料總要有地方寫。除非這張還沒結束前就有 buffer 回到 <code>dma_queue</code>（driver 在 frame 中途的 line count 中斷也會再看一次），否則下一張就寫進 dummy，整張丟掉。<a href="../v4l2-capture/">讀影像那一篇</a>的模擬用的是 USB 攝影機，假設 driver 在 frame 開始時才去拿 buffer；unicam 提早了一張。<span class="sn">dummy buffer 只配了一頁（4 KiB），一張 1080p 的 frame 遠比它大。原始碼註解說，硬體在環狀 buffer 模式下有一個還沒完全查清楚的溢位 bug，所以寫進暫存器的結束位址等於起始位址，也就是告訴硬體這塊的大小是 0。</span></li>
+      <li><strong>串流中 driver 一直佔著兩塊。</strong>一塊是正在寫的 cur，一塊是已經排好的 next。4 塊 buffer 時，每一次 frame start 的那一刻，程式手上加上 done_list 裡等著被拿的，最多只能有 2 塊，否則下一張通常就丟了。</li>
+      <li><strong>sequence 數的是 sensor 送出的張數。</strong>寫進 dummy 的那張雖然沒交出去，frame end 時 sequence 照樣加一，所以程式看到的 sequence 會跳號，跳幾號就丟了幾張。timestamp 在 frame start 時用 <code>ktime_get_ns()</code> 取，是第一個 byte 到達的時間，時鐘是 <code>CLOCK_MONOTONIC</code>。</li>
+    </ul>
+    <details>
+      <summary>證明：N 塊 buffer 時，程式加 done_list 最多 N − 2 塊才不會丟 frame</summary>
+      <p>看第 k 張的 frame start 那一刻。driver 剛處理完第 k − 1 張的 frame end，cur 指向第 k 張要寫的 buffer（假設它不是 dummy），next 已被清空，接著要從 <code>dma_queue</code> 拿一塊當 next。每塊 buffer 這時一定在四個地方之一：cur、<code>dma_queue</code>、done_list、程式手上（next 剛被清空，不算）。所以 <code>dma_queue</code> 的塊數 = N − 1 − （done_list 加程式手上的塊數）。</p>
+      <p>第 k + 1 張要有地方寫，<code>dma_queue</code> 至少要有 1 塊，也就是 done_list 加程式手上 ≤ N − 2。反過來，如果這時超過 N − 2，next 就指向 dummy；除非在第 k 張寫完之前有 QBUF 進來、而且剛好被 line count 中斷撿到，否則第 k + 1 張會丟掉。</p>
+      <p>對照<a href="../v4l2-capture/">讀影像那一篇</a>的簡化模型：driver 在 frame 開始時才拿 buffer，同樣的推理得到的上限是 N − 1。差的那一塊就是被 next 提早佔住的那塊。</p>
+    </details>
+    <p>frame start 時 unicam 還會送出一個 <code>V4L2_EVENT_FRAME_SYNC</code> 事件，帶著這張的 sequence。程式可以訂閱它，在影像寫完之前就知道「第 k 張開始了」，例如拿來觸發別的感測器。</p>
+  </section>
+
+  <section class="prose">
+    <h2>自己看</h2>
+    <p>在接著 IMX219 的 Raspberry Pi 上（裝置編號和 I²C bus 編號依系統而定）：</p>
+<pre class="code"><span class="c"># 整張圖：每個 entity、pad 的格式、link，以及對應的 /dev 節點</span>
+media-ctl -d /dev/media0 -p
+
+<span class="c"># sensor 那個 entity 對應哪個 /dev/v4l-subdevN</span>
+media-ctl -d /dev/media0 -e "imx219 10-0010"
+
+<span class="c"># 照這一頁的順序設格式：sensor 的 pad 0、unicam 的 pad 0（pad 1 會照抄），最後是 video device</span>
+media-ctl -d /dev/media0 -V '"imx219 10-0010":0 [fmt:SRGGB10_1X10/1920x1080]'
+media-ctl -d /dev/media0 -V '"unicam":0 [fmt:SRGGB10_1X10/1920x1080]'
+v4l2-ctl -d /dev/video0 --set-fmt-video=width=1920,height=1080,pixelformat=pRAA
+
+<span class="c"># 串流 60 張，每次 DQBUF 印出 index、sequence、timestamp</span>
+v4l2-ctl -d /dev/video0 --stream-mmap=4 --stream-count=60 --verbose
+
+<span class="c"># sensor 的 control：曝光、增益、翻轉、測試圖樣</span>
+v4l2-ctl -d /dev/v4l-subdev1 --list-ctrls
+
+<span class="c"># /dev/video0 沒出現時：notifier 還在等誰</span>
+sudo cat /sys/kernel/debug/v4l2-async/pending_async_subdevices
+dmesg | grep -i imx219</pre>
+    <p>entity 的名字 <code>imx219 10-0010</code> 是 driver 名稱加上「I²C bus 編號－位址」。Raspberry Pi OS 上相機接口的 I²C bus 通常是 10，位址 0x10 寫在 device tree 的 <code>reg</code> 裡。用 libcamera 的程式（例如 <code>rpicam-hello</code>）會自動做上面那三行設定，所以平常不需要自己下 <code>media-ctl</code>；它們在 driver 開發和除錯時才用得到。</p>
+    <p>寫新的 V4L2 driver 時還有一個工具：<code>v4l2-compliance -m /dev/media0</code> 會把整條 pipeline 的每個節點都測一遍，檢查 ioctl 的行為、buffer 的狀態轉換、media 圖的一致性合不合規格。kernel 的 media 子系統要求新 driver 送進 upstream 之前要通過它。</p>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>影像由 SoC 接收端的 DMA 直接寫進記憶體，sensor 只管送、不存整張 frame；sensor 的暫存器要經 I²C 才碰得到，所以只能在可以睡的地方寫。SoC 上的相機不是一個 driver，而是好幾個各管一顆晶片的 driver，靠 V4L2 接成一張圖：sensor 只交出一個 subdev，bridge driver 建 video device、media device 和整張圖。兩邊靠 device tree 裡互指的 endpoint 和 v4l2-async 找到彼此，誰先 probe 都可以，但 <code>/dev/video0</code> 要等兩邊都到齊才會出現。格式在每個 pad 各設各的，STREAMON 時沿著 link 檢查，不合就是 EPIPE。buffer 的佇列由 videobuf2 管，driver 只填幾個回呼，並保證每塊拿到的 buffer 都用 <code>vb2_buffer_done</code> 還一次；unicam 的硬體要提早一張排好下一塊，所以串流中 driver 會同時佔著兩塊。</p>
+    <p>下一篇<a href="../v4l2-formats/">V4L2 影像格式名稱怎麼讀</a>把這一頁出現的 <code>SRGGB10_1X10</code>、<code>pRAA</code> 這些名字拆開來讀；再下一篇<a href="../v4l2-capture/">從 /dev/video0 讀影像</a>站到程式那一側：同一串 buffer 輪轉從程式看是什麼樣子，在這種平台上一般程式又為什麼交給 libcamera。車用相機中間還多了 GMSL 串列器和解串器，它們在圖上也是 subdev，見 <a href="../../camera-sync/">GMSL 相機與多相機同步</a>。之後的除錯那一篇會用到這裡：vb2 在 <code>buf_queue</code> 和 <code>buffer_done</code> 都有 tracepoint，ftrace 可以直接看到每塊 buffer 的輪轉。</p>
+    <p>這一頁省略了 ISP：sensor 送出的是 RAW Bayer，要變成 YUV 或 RGB，還得經過另一條有自己 video device 和 subdev 的 pipeline。也省略了 metadata 那一路、一條 CSI-2 上用 virtual channel 跑好幾路資料的 streams API，以及鏡頭馬達、閃光燈這些掛在 sensor 旁邊的元件。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+
+  <p class="foot">來源：Linux v7.3 原始碼（<code>drivers/media/i2c/imx219.c</code>；<code>drivers/media/platform/broadcom/bcm2835-unicam.c</code>；<code>drivers/media/common/videobuf2/videobuf2-core.c</code>、<code>include/media/videobuf2-core.h</code>；<code>drivers/media/v4l2-core/v4l2-async.c</code>、<code>v4l2-subdev.c</code>、<code>v4l2-device.c</code>、<code>v4l2-i2c.c</code>；<code>include/uapi/linux/videodev2.h</code>）；device tree binding <code>Documentation/devicetree/bindings/media/brcm,bcm2835-unicam.yaml</code>、<code>media/i2c/sony,imx219.yaml</code>；Linux Media Infrastructure kernel API（V4L2 sub-devices、V4L2 async、Media Controller devices、videobuf2）與 media 子系統的 maintainer entry profile。</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const clone = o => JSON.parse(JSON.stringify(o));
+
+const CODE = [
+  { h: '// imx219.c：sensor driver，掛在 I²C 上' },
+  { n: 1, s: 'probe(client)' },
+  { n: 2, s: '    開電源：三組 regulator、24 MHz 的 xclk、reset GPIO' },
+  { n: 3, s: '    讀暫存器 0x0000，不是 0x0219 就放棄' },
+  { n: 4, s: '    初始化 subdev：一個 source pad，預設 3280×2464 SRGGB10_1X10' },
+  { n: 5, s: '    v4l2_async_register_subdev_sensor()        // 登記：我在這裡' },
+  { n: 6, s: 'set_fmt(pad 0)：挑最接近的 mode，只存進 subdev state' },
+  { n: 7, s: 'enable_streams()：寫一串暫存器，最後 MODE_SELECT = 1' },
+  { h: '// bcm2835-unicam.c：bridge driver，SoC 上的 CSI-2 接收端' },
+  { n: 8, s: 'probe(pdev)' },
+  { n: 9, s: '    ioremap 暫存器，request_irq(unicam_isr)' },
+  { n: 10, s: '    註冊 media_device（/dev/media0）和 v4l2_device' },
+  { n: 11, s: '    自己的 subdev：pad 0 收，pad 1 送影像，pad 2 送 metadata' },
+  { n: 12, s: '    讀 device tree 的 endpoint，登記 notifier：等對面那個 sensor' },
+  { n: 13, s: 'bound(sensor)：建 link imx219:0 → unicam:0' },
+  { n: 14, s: 'complete()：vb2_queue_init，video_register_device → /dev/video0、video1' },
+  { n: 15, s: 'set_fmt(pad 0)：照抄到 pad 1，不往前傳' },
+  { n: 16, s: 's_fmt(/dev/video0)：只記在 video device，不往前傳' },
+  { n: 17, s: 'queue_setup()：每塊 buffer 要 sizeimage bytes' },
+  { n: 18, s: 'buf_queue(vb)：接到 dma_queue 尾端' },
+  { n: 19, s: 'start_streaming()：pipeline_start，檢查每條 link 兩端的格式' },
+  { n: 20, s: '    cur = next = dma_queue 第一塊，啟動接收端，叫 sensor enable_streams' },
+  { n: 21, s: 'isr：frame start：cur 記 timestamp；next 換成 dma_queue 第一塊，沒有就指向 dummy' },
+  { n: 22, s: '     frame end：vb2_buffer_done(cur, sequence)，cur = next，sequence++' },
+  { n: 23, s: 'stop_streaming()：叫 sensor 停，dma_queue、cur、next 全部以 ERROR 還給 vb2' },
+];
+
+const SCENES = [
+  { key: 'sfirst', label: '開機：sensor 先 probe' },
+  { key: 'ufirst', label: '開機：unicam 先 probe' },
+  { key: 'nosensor', label: '開機：sensor 沒回應' },
+  { key: 'epipe', label: '格式沒設就 STREAMON' },
+  { key: 'ok', label: '串流：程式跟得上' },
+  { key: 'slow', label: '串流：程式太慢' },
+];
+
+const F_SENSOR_DEF = '3280×2464 SRGGB10_1X10';
+const F_UNICAM_DEF = '640×480 UYVY8_1X16';
+const F_VIDEO_DEF = '640×480 YUYV';
+const F_BUS = '1920×1080 SRGGB10_1X10';
+const F_MEM = '1920×1080 pRAA';
+const DEVS_ALL = ['/dev/media0', '/dev/video0', '/dev/video1', '/dev/v4l-subdev0', '/dev/v4l-subdev1'];
+
+// The media graph and probe state. sensor / unicam: none | probing | alone | in | failed; links: none | ok | bad.
+function emptyGraph() {
+  return {
+    sensor: 'none', unicam: 'none', vnodes: false, link1: 'none', link2: 'none',
+    fmt: { s0: '', u0: '', u1: '', v0: '' }, bad: [], devs: [],
+    ctx: '—', sst: '還沒 probe', ust: '還沒 probe', wait: '—', loose: '—',
+  };
+}
+function readyGraph(formatsSet) {
+  const G = emptyGraph();
+  Object.assign(G, { sensor: 'in', unicam: 'in', vnodes: true, link1: 'ok', link2: 'ok', devs: DEVS_ALL.slice(), sst: '完成', ust: '完成' });
+  G.fmt = formatsSet
+    ? { s0: F_BUS, u0: F_BUS, u1: F_BUS, v0: F_MEM }
+    : { s0: F_SENSOR_DEF, u0: F_UNICAM_DEF, u1: F_UNICAM_DEF, v0: F_VIDEO_DEF };
+  return G;
+}
+
+// ---------------- boot scenarios ----------------
+function bootSim(kind) {
+  const S = [], G = emptyGraph();
+  const snap = (lines, say) => S.push({ mode: 'boot', lines, say, G: clone(G) });
+
+  snap([], {
+    sfirst: '開機。kernel 從 device tree 建出兩個 device：某條 I²C bus 上位址 0x10 的 <code>sensor@10</code>（compatible 是 <code>sony,imx219</code>），和 SoC 裡的 <code>csi@7e801000</code>（<code>brcm,bcm2835-unicam</code>）。兩個 driver 是兩個 module，誰先 probe 沒有保證。這個情境是 sensor 先。',
+    ufirst: '開機，同樣兩個 device。這次 unicam 的 module 先載入、先 probe，sensor 晚到，例如它的 regulator 還沒準備好，第一次 probe 回傳 <code>-EPROBE_DEFER</code>，稍後才重試成功。',
+    nosensor: '開機，同樣兩個 device。但相機的排線沒插好：device tree 說 0x10 有一顆 sensor，I²C bus 上卻沒有任何東西會回應。',
+  }[kind]);
+
+  const unicamProbe = () => {
+    G.unicam = 'probing'; G.ust = 'probe 中'; G.ctx = 'unicam 的 probe';
+    snap([8], 'platform bus 用 <code>compatible = "brcm,bcm2835-unicam"</code> 找到 unicam driver，呼叫 <code>unicam_probe</code>。');
+    snap([9], '把 device tree 裡 <code>reg</code> 的兩段暫存器（<code>unicam</code>、<code>cmi</code>）用 ioremap 對應進 kernel 的位址空間，拿到 <code>lp</code> 和 <code>vpu</code> 兩個 clock，登記中斷處理程式 <code>unicam_isr</code>。硬體還沒啟動，中斷不會來。');
+    G.devs.push('/dev/media0');
+    snap([10], '建 <code>media_device</code> 和 <code>v4l2_device</code>。<code>media_device_register</code> 讓 <code>/dev/media0</code> 出現：從這一刻起 <code>media-ctl -p</code> 就看得到這張圖，雖然上面還什麼都沒有。');
+    G.unicam = 'in'; G.fmt.u0 = F_UNICAM_DEF; G.fmt.u1 = F_UNICAM_DEF;
+    snap([11], '建 unicam 自己的 subdev：pad 0 收、pad 1 送影像、pad 2 送 metadata，收進自己的 <code>v4l2_device</code>，成為圖上第一個 entity。pad 的預設格式是 640×480 UYVY8_1X16。');
+  };
+  const sensorProbe = ok => {
+    G.sensor = 'probing'; G.sst = 'probe 中'; G.ctx = 'imx219 的 probe';
+    snap([1], 'I²C core 用 <code>compatible = "sony,imx219"</code> 找到 imx219 driver，呼叫 <code>imx219_probe</code>。<code>client</code> 代表 bus 上位址 0x10 的那個裝置。');
+    snap([2], '先檢查 xclk 是 24 MHz，再拿 VANA（2.8 V）、VDIG（1.8 V）、VDDL（1.2 V）三組 regulator 和 reset GPIO，全部打開。sensor 上電前讀不到任何暫存器。');
+    if (!ok) {
+      G.sensor = 'failed'; G.sst = 'probe 失敗'; G.ctx = '—';
+      snap([3], '用 I²C 讀 0x0000 的 chip ID。0x10 這個位址沒有任何裝置回 ACK，讀取失敗，dmesg 留下一行 <code>failed to read chip id 219</code>。probe 關掉電源，回傳錯誤。<span class="warn">sensor 從頭到尾沒有向 v4l2-async 登記，unicam 的 notifier 會一直等下去。</span>');
+      return false;
+    }
+    snap([3], '用 I²C 讀 0x0000 的 chip ID，讀到 0x0219，確定對面是一顆 IMX219。接著把 MODE_SELECT 寫成 1 再寫回 0，讓 CSI-2 的線進入閒置狀態。');
+    G.sensor = 'alone'; G.fmt.s0 = F_SENSOR_DEF;
+    snap([4], '初始化 subdev：名字是 <code>imx219 10-0010</code>（driver 名、I²C bus 編號、位址），一個 source pad，預設格式 3280×2464 SRGGB10_1X10，再建曝光、增益這些 control。它現在只是一個物件，還不在任何 media 圖裡（虛線）。');
+    return true;
+  };
+  const notifier = sensorWaiting => {
+    if (sensorWaiting) {
+      G.wait = '—';
+      snap([12], '讀 unicam 的 endpoint：CSI-2 D-PHY、2 條 lane，不超過 <code>brcm,num-data-lanes</code>。把 <code>remote-endpoint</code> 指的節點放進 notifier，<code>v4l2_async_nf_register</code>。v4l2-async 立刻檢查已經登記過的 subdev，發現 <code>imx219 10-0010</code> 就是它在等的那個。');
+    } else {
+      G.wait = 'sensor@10 的 endpoint'; G.ust = '等 sensor'; G.ctx = '—';
+      snap([12], '讀 unicam 的 endpoint：CSI-2 D-PHY、2 條 lane。把 <code>remote-endpoint</code> 指的節點放進 notifier，<code>v4l2_async_nf_register</code>。目前沒有任何 subdev 對得上，unicam 的 probe 就這樣成功結束，notifier 留著等。<span class="note"><code>/dev/media0</code> 已經有了，<code>/dev/video0</code> 還沒有。</span>');
+    }
+  };
+  const bind = () => {
+    G.sensor = 'in'; G.link1 = 'ok'; G.loose = '—'; G.wait = '—'; G.ctx = 'v4l2-async 呼叫 unicam';
+    snap([13], 'v4l2-async 先把 imx219 的 subdev 收進 unicam 的 <code>v4l2_device</code>，它這才出現在 media 圖上，然後呼叫 unicam 的 <code>bound</code>。unicam 照 device tree 的 endpoint 建 link imx219:0 → unicam:0，標成 ENABLED 和 IMMUTABLE：這條線是焊死的，使用者不能拔掉或改接。');
+    G.vnodes = true; G.link2 = 'ok'; G.fmt.v0 = F_VIDEO_DEF; G.ust = '完成'; G.sst = '完成'; G.ctx = '—';
+    G.devs.push('/dev/video0', '/dev/video1', '/dev/v4l-subdev0', '/dev/v4l-subdev1');
+    snap([14], 'notifier 等的只有這一個，全部到齊，呼叫 <code>complete</code>。unicam 這時才初始化 vb2 的佇列（MMAP 和 DMABUF、dma-contig、<code>min_queued_buffers = 1</code>），註冊 <code>unicam-image</code> 和 <code>unicam-embedded</code> 兩個 video device，連上 pad 1、pad 2，再替兩個 subdev 建 <code>/dev/v4l-subdev*</code>。<code>/dev/video0</code> 到這裡才出現。');
+  };
+
+  if (kind === 'sfirst') {
+    sensorProbe(true);
+    G.loose = 'imx219 10-0010'; G.sst = '等人來接'; G.ctx = '—';
+    snap([5], '<code>v4l2_async_register_subdev_sensor</code>：向 v4l2-async 登記「我是 sensor@10 這個節點」。目前沒有任何 notifier 在等它，所以它被放進「還沒人接的 subdev」清單，probe 成功結束。sensor driver 的工作到此為止。');
+    unicamProbe();
+    notifier(true);
+    bind();
+  } else if (kind === 'ufirst') {
+    unicamProbe();
+    notifier(false);
+    sensorProbe(true);
+    G.wait = '—';
+    snap([5], '<code>v4l2_async_register_subdev_sensor</code>：向 v4l2-async 登記。這次 unicam 的 notifier 早就在等 sensor@10 這個節點，v4l2-async 當場配對，直接在 imx219 的 probe 裡呼叫 unicam 的 <code>bound</code> 和 <code>complete</code>。');
+    bind();
+    S[S.length - 1].say += '<span class="note">最後的圖和「sensor 先 probe」完全一樣：順序不同，結果相同。</span>';
+  } else {
+    unicamProbe();
+    notifier(false);
+    sensorProbe(false);
+    snap([], '開機完成，但沒有 <code>/dev/video0</code>。<code>/dev/media0</code> 在，<code>media-ctl -p</code> 只看得到 unicam 一個 entity。<code>/sys/kernel/debug/v4l2-async/pending_async_subdevices</code> 會列出 unicam 的 notifier 還在等的 fwnode，dmesg 裡有 imx219 那行 <code>failed to read chip id 219</code>。<span class="warn">程式看到的症狀是「找不到 /dev/video0」，問題卻在 I²C 那一層。</span>');
+  }
+  return S;
+}
+
+// ---------------- streaming scenarios ----------------
+const T = 100 / 3, R = 20.4, N = 4;
+const ms = x => x.toFixed(1);
+
+function streamSim(kind) {
+  const S = [];
+  const W = {
+    t: null, ctx: '—', app: '—', ret: '—', vq: [], dmaq: [], cur: null, next: null, reg: '—', done: [],
+    seq: 0, started: false, inFrame: false, frames: [], bufs: [], last: null, alloc: false,
+    G: readyGraph(kind !== 'epipe'),
+  };
+  for (let i = 0; i < N; i++) W.bufs.push({ seq: null, ts: null });
+  const snap = (lines, say, moved = []) => S.push({
+    mode: 'stream', lines, say, moved, G: clone(W.G),
+    t: W.t, ctx: W.ctx, app: W.app, ret: W.ret, vq: W.vq.slice(), dmaq: W.dmaq.slice(), cur: W.cur, next: W.next,
+    reg: W.reg, done: W.done.slice(), seq: W.seq, inFrame: W.inFrame, frames: clone(W.frames), last: W.last && { ...W.last }, alloc: W.alloc,
+  });
+
+  const streamonQueue = () => {
+    W.ctx = '程式的 ioctl（STREAMON）';
+    const moved = W.vq.slice();
+    W.dmaq = W.vq.slice(); W.vq = [];
+    snap([18], `STREAMON 進到 <code>vb2_core_streamon</code>。已經排了 ${N} 塊，不少於 <code>min_queued_buffers</code>，所以呼叫 <code>vb2_start_streaming</code>：先把 vb2 手上的 ${moved.map(i => 'B' + i).join('、')} 一塊塊用 <code>buf_queue</code> 交給 driver，狀態從 QUEUED 變成 ACTIVE，unicam 把它們接到 <code>dma_queue</code>。`, moved);
+  };
+  const startOk = () => {
+    W.G.link1 = 'ok'; W.G.link2 = 'ok';
+    snap([19], '<code>start_streaming</code> 先呼叫 <code>video_device_pipeline_start</code>，沿著 link 檢查：imx219:0 和 unicam:0 都是 1920×1080 SRGGB10_1X10；unicam:1 是 SRGGB10_1X10，<code>/dev/video0</code> 是它對應的 <code>pRAA</code>，寬高也一樣。兩條都過。');
+    W.cur = W.dmaq.shift(); W.next = W.cur; W.reg = 'B' + W.cur;
+    snap([20], `從 <code>dma_queue</code> 拿出第一塊 B${W.cur}，cur 和 next 都指向它。接著 <code>v4l2_subdev_enable_streams</code> 先到 unicam 自己的 subdev：設好 2 條 lane、要收的 Data Type（RAW10 是 0x2B），把 B${W.cur} 的 DMA 位址寫進暫存器，打開 frame start、frame end 和 line count 中斷。`, [W.cur]);
+    W.ret = '0'; W.app = '睡在 DQBUF'; W.ctx = '程式的 ioctl（STREAMON）';
+    snap([7], 'unicam 再往前呼叫 sensor 的 <code>enable_streams</code>：runtime PM 開電，用 I²C 寫共用設定、2 lane 模式、1920×1080 的視窗和輸出大小，套用 control，最後 MODE_SELECT = 1。sensor 開始送。STREAMON 回傳 0，程式接著呼叫 DQBUF，done_list 是空的，睡著等。');
+  };
+
+  if (kind === 'epipe') {
+    snap([], '開機完成，<code>/dev/video0</code> 已經出現，但每個 pad 都還是 driver 的預設格式。程式照著<a href="../v4l2-capture/">讀影像那一篇</a>的步驟，只對 <code>/dev/video0</code> 設格式，然後開始串流。');
+    W.G.fmt.v0 = F_MEM; W.ctx = '程式的 ioctl（S_FMT）';
+    snap([16], 'S_FMT 要 1920×1080 <code>pRAA</code>（packed RAW10）。unicam 算出 <code>bytesperline</code> = 1920 × 10 ÷ 8 = 2400，對齊 32 bytes 還是 2400，<code>sizeimage</code> = 2400 × 1080 = 2,592,000，存在 video device 上。<span class="note">sensor 和 unicam 的 pad 都沒動：這個 driver 宣告了 <code>V4L2_CAP_IO_MC</code>，video device 的格式不往前傳。</span>');
+    W.alloc = true; W.ctx = '程式的 ioctl（REQBUFS）';
+    snap([17], `REQBUFS 要 ${N} 塊。vb2 呼叫 <code>queue_setup</code>，unicam 回報一個 plane、2,592,000 bytes。vb2 用 dma-contig 配出 ${N} 塊各自連續的記憶體，都在程式手上。`, [0, 1, 2, 3]);
+    W.vq = [0, 1, 2, 3]; W.ctx = '程式的 ioctl（QBUF）';
+    snap([], `程式 QBUF ${N} 次。vb2 每次先呼叫 driver 的 <code>buf_prepare</code>（確認夠大、記下 DMA 位址），但還沒 STREAMON，buffer 留在 vb2 手上，狀態是 QUEUED，driver 還看不到它們。`, [0, 1, 2, 3]);
+    streamonQueue();
+    W.G.link1 = 'bad'; W.G.link2 = 'bad'; W.G.bad = ['s0', 'u0', 'u1', 'v0'];
+    snap([19], '<code>start_streaming</code> 呼叫 <code>video_device_pipeline_start</code>，沿著 link 檢查。imx219:0 是 3280×2464 SRGGB10_1X10，unicam:0 是 640×480 UYVY8_1X16：寬、高、code 全不一樣。unicam:1 → <code>/dev/video0</code> 也不合：UYVY8_1X16 對應的是 <code>UYVY</code>，不是 <code>pRAA</code>，大小也不同。<span class="warn">pipeline_start 回傳 -EPIPE。</span>');
+    const back = W.dmaq.slice();
+    W.vq = back; W.dmaq = []; W.ret = '-1，errno = EPIPE'; W.app = 'STREAMON 失敗';
+    snap([19], `<code>start_streaming</code> 失敗時，規定要把 <code>buf_queue</code> 拿到的 buffer 以 QUEUED 還回去：${back.map(i => 'B' + i).join('、')} 回到 vb2 手上，就像 STREAMON 沒發生過。STREAMON 回傳 −1，<code>errno</code> 是 EPIPE（Broken pipe）。<span class="warn">dmesg 什麼都沒有：說明哪裡不合的訊息都是 dev_dbg，預設不印。</span>`, back);
+    W.G.fmt.s0 = F_BUS; W.G.bad = ['u0', 'u1', 'v0']; W.ctx = 'media-ctl（/dev/v4l-subdev1）'; W.app = '—';
+    snap([6], '修法是用 <code>media-ctl</code> 從 sensor 開始往下設。對 <code>imx219 10-0010</code> 的 pad 0 設 SRGGB10_1X10/1920x1080：sensor 從四種 mode 裡挑到正好 1920×1080 的那個（從中央裁切，不做 binning），存進 subdev state。暫存器要到 enable_streams 才寫。');
+    W.G.fmt.u0 = F_BUS; W.G.fmt.u1 = F_BUS; W.G.bad = []; W.G.link1 = 'ok'; W.G.link2 = 'ok'; W.ctx = 'media-ctl（/dev/v4l-subdev0）';
+    snap([15], '再對 <code>unicam</code> 的 pad 0 設同樣的格式。unicam 不做轉換，pad 1 自動照抄。現在 <code>pRAA</code> 正是 SRGGB10_1X10 對應的 fourcc，寬高也一樣，三段都對上了。');
+    streamonQueue();
+    startOk();
+    return S;
+  }
+
+  // ok / slow: formats were set beforehand, 4 buffers allocated and queued, nothing given to the driver yet.
+  W.alloc = true; W.vq = [0, 1, 2, 3];
+  snap([], kind === 'ok'
+    ? '每個 pad 都已經用 <code>media-ctl</code> 設成 1920×1080 SRGGB10_1X10，<code>/dev/video0</code> 是 <code>pRAA</code>。程式 REQBUFS 拿到 4 塊、全部 QBUF，還沒 STREAMON，所以 buffer 都在 vb2 手上。程式每張處理 8 ms。'
+    : '設定和「跟得上」相同，但程式每張要處理 104.6 ms，超過三張 frame 的時間。看 driver 什麼時候開始沒有 buffer 可排，以及丟掉的是哪幾張。');
+  streamonQueue();
+  startOk();
+
+  const P = kind === 'ok' ? 8 : 104.6;
+  const STOP = kind === 'ok' ? 96 : 256;
+  let k = 0, pendingFE = null, appState = 'wait', appUntil = 0, held = null, first = true, firstQ = true;
+  const frameOf = n => W.frames.find(f => f.k === n);
+
+  const dq = () => {
+    const i = W.done.shift(), b = W.bufs[i];
+    held = i; W.ctx = '程式（DQBUF 回來）';
+    frameOf(b.seq).st = 'got';
+    const prev = W.last ? W.last.seq : null;
+    W.last = { i, seq: b.seq, ts: b.ts, lat: W.t - b.ts };
+    appState = 'proc'; appUntil = W.t + P; W.app = `處理 B${i}，到 t = ${ms(appUntil)} ms`;
+    let say = `程式的 DQBUF 從 <code>vb2_core_dqbuf</code> 回來，拿到 done_list 最前面的 B${i}：sequence ${b.seq}、timestamp ${ms(b.ts)} ms，這張已經是 ${ms(W.t - b.ts)} ms 前開始拍的。這一步 driver 沒有參與，全在 vb2 裡。程式開始處理，要 ${P} ms。`;
+    if (prev !== null && b.seq - prev > 1) {
+      const miss = [];
+      for (let s = prev + 1; s < b.seq; s++) miss.push(s);
+      say += `<span class="warn">上一張是 ${prev}，這張是 ${b.seq}：第 ${miss.join('、')} 張丟了。</span>`;
+    } else if (W.done.length) {
+      say += `<span class="note">done_list 裡還排著 ${W.done.map(j => 'B' + j).join('、')}，都是更新的 frame，但 DQBUF 一次只拿最舊的一塊。</span>`;
+    }
+    snap([], say, [i]);
+  };
+
+  for (let guard = 0; guard < 200; guard++) {
+    const tFS = k * T, tFE = pendingFE === null ? Infinity : pendingFE * T + R, tApp = appState === 'proc' ? appUntil : Infinity;
+    const t = Math.min(tFS, tFE, tApp);
+    if (t > STOP) break;
+    W.t = t;
+    if (tFE === t) {
+      const n = pendingFE; pendingFE = null; W.inFrame = false; W.ctx = '中斷：frame end';
+      let inc = W.started, say;
+      const moved = [];
+      if (W.cur !== null && W.cur !== W.next) {
+        const i = W.cur;
+        W.bufs[i].seq = W.seq; W.done.push(i); frameOf(n).st = 'done'; inc = true; moved.push(i);
+        say = `第 ${n} 張寫完，frame end 中斷。B${i} 填上 sequence ${W.seq}，<code>vb2_buffer_done(DONE)</code> 把它放進 done_list，並叫醒等在 DQBUF 的 task。`;
+      } else {
+        say = `第 ${n} 張（寫進 dummy 的那張）結束。沒有 buffer 可以交，但 sequence 照樣加一：它數的是 sensor 送出的張數，不是交出去的張數。`;
+      }
+      W.cur = W.next;
+      if (W.cur !== null) { moved.push(W.cur); say += ` cur 換成 next 的 B${W.cur}，它的位址已經在暫存器裡，下一張開始時硬體會寫進去。`; }
+      else say += ' next 是空的，cur 也跟著變成空的：下一張開始時沒有 buffer。';
+      if (inc) { W.seq++; W.started = false; }
+      snap([22], say, moved);
+      if (appState === 'wait' && W.done.length) dq();
+      continue;
+    }
+    if (tFS === t) {
+      W.ctx = '中斷：frame start'; W.inFrame = true;
+      const moved = [];
+      let say;
+      if (W.cur !== null) {
+        W.bufs[W.cur].ts = t; W.frames.push({ k, st: 'fill', b: W.cur });
+        say = first
+          ? `第 ${k} 張的第一個 byte 到了，接收端發出 frame start 中斷，CPU 跳進 <code>unicam_isr</code>。硬體這一刻讀走暫存器裡 B${W.cur} 的位址，這一張就寫進 B${W.cur}；driver 用 <code>ktime_get_ns()</code> 記下 timestamp ${ms(t)} ms。`
+          : `第 ${k} 張開始，寫進 B${W.cur}，timestamp ${ms(t)} ms。`;
+      } else {
+        W.frames.push({ k, st: 'drop' });
+        say = `第 ${k} 張開始，但 cur 是空的：上一次 frame start 時 <code>dma_queue</code> 沒有 buffer，暫存器指著 dummy。<span class="warn">這一張整張寫進 dummy，丟掉。</span>`;
+      }
+      W.next = null; W.reg = 'dummy';
+      if (W.dmaq.length) {
+        W.next = W.dmaq.shift(); W.reg = 'B' + W.next; moved.push(W.next);
+        say += first
+          ? ` 接著先把 next 指向 dummy，再從 <code>dma_queue</code> 拿出 B${W.next}，把它的位址寫進暫存器。這是給第 ${k + 1} 張用的：硬體要到下一個 frame start 才會讀走它。`
+          : ` next 換成 <code>dma_queue</code> 最前面的 B${W.next}，位址寫進暫存器，給第 ${k + 1} 張用。`;
+      } else {
+        say += `<span class="warn">dma_queue 是空的，暫存器只能填 dummy 的位址。這張寫完前如果沒有 buffer 回來，第 ${k + 1} 張也會丟。</span>`;
+      }
+      first = false; W.started = true;
+      snap([21], say, moved);
+      pendingFE = k; k++;
+      continue;
+    }
+    // the program finishes processing: QBUF, then DQBUF again or sleep
+    const i = held; held = null;
+    W.dmaq.push(i); W.ctx = '程式的 ioctl（QBUF）';
+    let say = `處理完，QBUF B${i}。vb2 看到已經在串流，馬上呼叫 <code>buf_queue</code>，B${i} 接到 <code>dma_queue</code> 尾端，狀態回到 ACTIVE。`;
+    if (firstQ) say += '<span class="note">這段跑在程式自己的 ioctl 裡，和中斷處理程式搶同一個 dma_queue，所以 unicam 用 spin_lock_irq 保護。</span>';
+    firstQ = false;
+    if (W.done.length) { W.app = '準備 DQBUF'; snap([18], say, [i]); dq(); }
+    else { appState = 'wait'; W.app = '睡在 DQBUF'; snap([18], say + ' done_list 是空的，程式接著 DQBUF，睡著等。', [i]); }
+  }
+
+  // STREAMOFF
+  W.t = Math.min(W.t + 2, STOP); W.ctx = '程式的 ioctl（STREAMOFF）';
+  const lost = [];
+  W.frames.forEach(f => { if (f.st === 'done' || f.st === 'fill') { f.st = 'lost'; lost.push(f.k); } });
+  const giveBack = [...W.dmaq, ...(W.cur !== null ? [W.cur] : []), ...(W.next !== null && W.next !== W.cur ? [W.next] : [])];
+  const moved = [...giveBack, ...W.done];
+  W.dmaq = []; W.cur = null; W.next = null; W.reg = '—'; W.done = []; held = null; W.inFrame = false;
+  W.app = '結束'; W.ret = '—';
+  snap([23], `STREAMOFF：vb2 呼叫 <code>stop_streaming</code>。unicam 先叫 sensor 的 <code>disable_streams</code> 把 MODE_SELECT 寫回 0、停掉接收端，再把 ${giveBack.map(j => 'B' + j).join('、')} 以 ERROR 交回 vb2。vb2 清空 done_list，所有 buffer 回到程式手上。` + (lost.length ? `<span class="warn">第 ${lost.join('、')} 張已經進了 driver 或 done_list，程式還沒拿，就此丟掉。</span>` : ''), moved);
+  return S;
+}
+
+// ---------------- rendering ----------------
+function renderCode(lines) {
+  $('pseudo').innerHTML = CODE.map(c => c.h
+    ? `<span class="pl cm">${esc(c.h)}</span>`
+    : `<span class="pl${lines.includes(c.n) ? ' on' : ''}">${String(c.n).padEnd(4)}${esc(c.s)}</span>`).join('');
+}
+
+function renderGraph(G, P) {
+  const pad = (key, label, val) => {
+    const cls = ['pd'];
+    if (G.bad.includes(key)) cls.push('bad');
+    else if (P && P.fmt[key] !== val && val) cls.push('chg');
+    return `<div class="${cls.join(' ')}"><span>${label}</span><b>${esc(val || '—')}</b></div>`;
+  };
+  const stateCls = (s, prev) => {
+    const c = ['ent'];
+    if (s === 'none' || s === 'probing') c.push('ghost');
+    if (s === 'alone') c.push('alone');
+    if (s === 'failed') c.push('fail');
+    if (P && s !== prev && (s === 'alone' || s === 'in')) c.push('chg');
+    return c.join(' ');
+  };
+  const sNote = { none: '還沒 probe', probing: 'probe 中', alone: '還不在圖裡', in: 'sensor subdev', failed: 'probe 失敗' }[G.sensor];
+  const uNote = { none: '還沒 probe', probing: 'probe 中', in: 'bridge 的 subdev' }[G.unicam];
+  const link = (st, prev, text) => {
+    const c = ['lk', st];
+    if (P && st === 'ok' && prev !== 'ok') c.push('chg');
+    return `<div class="${c.join(' ')}">${text}${st === 'bad' ? '：格式對不上' : st === 'none' ? '：還沒建' : ''}</div>`;
+  };
+  const vCls = ['ent'];
+  if (!G.vnodes) vCls.push('ghost');
+  if (P && G.vnodes && !P.vnodes) vCls.push('chg');
+  $('graph').innerHTML = [
+    `<div class="${stateCls(G.sensor, P && P.sensor)}"><div class="en"><span>imx219 10-0010</span><small>${sNote}</small></div>${pad('s0', 'pad 0 送', G.fmt.s0)}</div>`,
+    link(G.link1, P && P.link1, '↓ imx219:0 → unicam:0'),
+    `<div class="${stateCls(G.unicam, P && P.unicam)}"><div class="en"><span>unicam</span><small>${uNote}</small></div>${pad('u0', 'pad 0 收', G.fmt.u0)}${pad('u1', 'pad 1 送影像', G.fmt.u1)}<div class="pd"><span>pad 2 送 metadata</span><b>這頁不用</b></div></div>`,
+    `<div class="vrow">${link(G.link2, P && P.link2, '↓ unicam:1 → video0')}<div class="lk ${G.vnodes ? 'ok' : 'none'}">↓ unicam:2 → video1</div></div>`,
+    `<div class="vrow"><div class="${vCls.join(' ')}"><div class="en"><span>unicam-image</span><small>/dev/video0</small></div>${pad('v0', '記憶體格式', G.fmt.v0)}</div><div class="${vCls.join(' ')} dim"><div class="en"><span>unicam-embedded</span><small>/dev/video1</small></div></div></div>`,
+  ].join('');
+  $('devs').innerHTML = G.devs.length
+    ? G.devs.map(d => `<span class="dev${P && !P.devs.includes(d) ? ' chg' : ''}">${d}</span>`).join('')
+    : '<span class="none">還沒有任何 /dev 節點</span>';
+}
+
+function kvHtml(rows, prevRows) {
+  const pv = prevRows ? new Map(prevRows.map(([k, v]) => [k, v])) : null;
+  return `<dl class="kv">${rows.map(([k, v, bad]) => `<dt>${k}</dt><dd class="${bad ? 'bad' : (pv && pv.has(k) && pv.get(k) !== v ? 'chg' : '')}">${v}</dd>`).join('')}</dl>`;
+}
+
+function bootRows(s) {
+  const G = s.G;
+  return [
+    ['正在跑', esc(G.ctx)],
+    ['imx219', esc(G.sst), G.sensor === 'failed'],
+    ['unicam', esc(G.ust)],
+    ['notifier 在等', esc(G.wait)],
+    ['還沒人接的 subdev', esc(G.loose)],
+  ];
+}
+
+function streamRows(s) {
+  return [
+    ['時間', s.t === null ? '—（還沒 STREAMON）' : `t = ${ms(s.t)} ms`],
+    ['正在跑', esc(s.ctx)],
+    ['DMA 位址暫存器', s.reg, s.reg === 'dummy'],
+    ['sequence', s.t === null ? '—' : String(s.seq)],
+    ['程式', esc(s.app)],
+    ['STREAMON 回傳', s.ret, s.ret.startsWith('-1')],
+    ['上次 DQBUF', s.last ? `B${s.last.i}、sequence ${s.last.seq}、延遲 ${ms(s.last.lat)} ms` : '—'],
+  ];
+}
+
+const LANES = [
+  { k: 'app', name: '程式手上', fl: 'DEQUEUED' },
+  { k: 'vq', name: 'vb2 收下，還沒交給 driver', fl: 'QUEUED' },
+  { k: 'dmaq', name: 'dma_queue', fl: 'ACTIVE' },
+  { k: 'next', name: 'next：排給下一張', fl: 'ACTIVE' },
+  { k: 'cur', name: 'cur：這一張寫進去的', fl: 'ACTIVE' },
+  { k: 'done', name: 'done_list', fl: 'DONE' },
+];
+
+function renderStream(s, P) {
+  const chip = (i, sub) => `<span class="chip${s.moved.includes(i) ? ' chg' : ''}">B${i}<small>${sub}</small></span>`;
+  const placed = new Set([...s.vq, ...s.dmaq, ...s.done, ...(s.cur !== null ? [s.cur] : []), ...(s.next !== null ? [s.next] : [])]);
+  const seqOf = i => { const f = s.frames.filter(x => x.b === i && x.st !== 'drop').pop(); return f ? `#${f.k}` : '空'; };
+  const body = {
+    app: s.alloc ? [0, 1, 2, 3].filter(i => !placed.has(i)).map(i => chip(i, s.last && s.last.i === i && s.app.startsWith('處理') ? `#${s.last.seq}` : '空')) : [],
+    vq: s.vq.map(i => chip(i, '空')),
+    dmaq: s.dmaq.map(i => chip(i, '空')),
+    next: s.next !== null && s.next !== s.cur ? [chip(s.next, '空')] : [],
+    cur: s.cur !== null ? [chip(s.cur, s.inFrame ? `寫 #${s.frames[s.frames.length - 1].k}` : '等下一張')] : [],
+    done: s.done.map(i => chip(i, seqOf(i))),
+  };
+  const empty = {
+    app: s.alloc ? '空' : '還沒 REQBUFS',
+    next: s.next !== null && s.next === s.cur ? '和 cur 同一塊' : (s.reg === 'dummy' ? 'dummy' : '空'),
+    cur: s.inFrame ? '空：這一張寫進 dummy' : '空',
+  };
+  const warnEmpty = { next: s.reg === 'dummy' && s.next === null, cur: s.inFrame && s.cur === null };
+  const lanes = LANES.map(l => {
+    const items = body[l.k];
+    const inner = items.length ? items.join('') : `<span class="none${warnEmpty[l.k] ? ' warn' : ''}">${empty[l.k] || '空'}</span>`;
+    return `<div class="lane"><div class="lh"><span>${l.name}</span><span class="fl">${l.fl}</span></div><div class="chips">${inner}</div></div>`;
+  }).join('');
+  const label = { fill: f => `B${f.b}`, done: () => '等拿', got: () => '拿到', drop: () => '丟', lost: () => '清掉' };
+  const fs = s.frames.slice(-12);
+  const frames = fs.length
+    ? fs.map(f => `<span class="fr ${f.st}">#${f.k}<small>${label[f.st](f)}</small></span>`).join('')
+    : '<span class="none">sensor 還沒開始送</span>';
+  return `<div class="panel-head"><span>每塊 buffer 在哪裡</span><span class="sub">右邊是 vb2 的狀態</span></div><div class="lanes">${lanes}</div>`
+    + `<div class="panel-head"><span>sensor 送出的 frame</span></div><div class="frames">${frames}</div>`
+    + `<div class="panel-head"><span>driver 和程式</span></div>${kvHtml(streamRows(s), P && P.mode === 'stream' ? streamRows(P) : null)}`;
+}
+
+const state = { scene: 'sfirst', trace: [], k: 0 };
+
+function render() {
+  const s = state.trace[state.k], P = state.k ? state.trace[state.k - 1] : null;
+  renderCode(s.lines);
+  renderGraph(s.G, P && P.G);
+  $('state').innerHTML = s.mode === 'boot'
+    ? `<div class="panel-head"><span>誰在等誰</span></div>${kvHtml(bootRows(s), P ? bootRows(P) : null)}`
+    : renderStream(s, P);
+  $('say').innerHTML = s.say;
+  site.terms($('say'));
+}
+
+const stepper = site.stepper(document.querySelector('[data-stepper]'), { onChange: k => { state.k = k; render(); } });
+
+function rebuild() {
+  state.trace = ['sfirst', 'ufirst', 'nosensor'].includes(state.scene) ? bootSim(state.scene) : streamSim(state.scene);
+  state.k = 0;
+  document.querySelectorAll('#scenes button').forEach(b => b.classList.toggle('chosen', b.dataset.key === state.scene));
+  stepper.setTotal(state.trace.length - 1);
+  stepper.set(0);
+}
+
+SCENES.forEach(sc => {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = sc.label; b.dataset.key = sc.key;
+  b.addEventListener('click', () => { state.scene = sc.key; rebuild(); });
+  $('scenes').appendChild(b);
+});
+rebuild();
+</script>
+</body>
+</html>

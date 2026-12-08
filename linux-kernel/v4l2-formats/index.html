@@ -6,8 +6,8 @@
 <title>V4L2 影像格式名稱怎麼讀</title>
 <meta name="description" content="從 V4L2 的 pipeline 講起，拆解 CSI-2 Data Type、media bus code、fourcc 三套格式名稱。選一個格式，看它在記憶體裡每個 bit 怎麼排、一行和一張 frame 要幾個 byte。">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
-<link rel="stylesheet" href="../assets/site.css">
-<script src="../assets/site.js"></script>
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
 <style>
 /* Layout: one reading column. The workbench is exploratory: pick a format, set width / height / alignment,
    read the three names, see the first few bytes bit by bit, and the four sizing steps filled in. */
@@ -51,19 +51,14 @@ table.cmp { min-width: 36rem; }
 <body>
 <main class="page">
   <header>
-    <a class="back" href="../">← Explorables</a>
+    <a class="back" href="../">← Linux kernel 怎麼運作</a>
     <h1><span class="mono">V4L2</span> 影像格式名稱怎麼讀</h1>
-    <p class="lead">接一顆相機到 Linux 板子上，會同時碰到 <code>RAW10</code>、<code>0x2B</code>、<code>SRGGB10_1X10</code>、<code>pRAA</code>、<code>RG10</code> 這一串名字。它們講的是同一份影像，只是分別描述它在線上、在元件之間、在記憶體裡的樣子。選一個格式，看每個 bit 落在哪裡。</p>
+    <p class="lead"><a href="../v4l2-driver/">上一篇</a>設 pad 格式時，已經碰到好幾個這種名字。接一顆相機到 Linux 板子上，會同時碰到 <code>RAW10</code>、<code>0x2B</code>、<code>SRGGB10_1X10</code>、<code>pRAA</code>、<code>RG10</code> 這一串名字。它們講的是同一份影像，只是分別描述它在線上、在元件之間、在記憶體裡的樣子。選一個格式，看每個 bit 落在哪裡。</p>
   </header>
 
   <section class="prose">
     <h2>同一份影像，三個地方三套名字</h2>
-    <p>Linux 的相機 driver 都掛在 <span class="term" data-def="Video for Linux 2。Linux kernel 處理相機、影像擷取卡、影像編解碼器的框架，提供 /dev/videoN 這類裝置和一組 ioctl。">V4L2</span> 底下。以 Raspberry Pi 4 接 Camera Module v2 為例：sensor 把影像沿著 <span class="term" data-def="MIPI CSI-2。手機和嵌入式相機最常用的序列介面，資料切成一個個封包，在 1 到 4 條差動訊號線上傳。">CSI-2</span> 的線送出來，Pi 的接收端 unicam 收下，再用 <span class="term" data-def="Direct Memory Access。硬體自己把資料搬進記憶體，不經過 CPU。DMA 引擎通常要求每一段資料從對齊的位址開始。">DMA</span> 寫進記憶體，應用程式從 <code>/dev/video0</code> 拿到 buffer。V4L2 把這條路拆成幾種元件：</p>
-    <ul>
-      <li><strong>video device</strong>：最後的 <code>/dev/videoN</code>。應用程式在這裡設定記憶體格式、要 buffer、開始串流。</li>
-      <li><strong><span class="term" data-def="sub-device。pipeline 中間的元件，例如 sensor、CSI-2 接收器、ISP。每個 subdev 可以有自己的 /dev/v4l-subdevN。">subdev</span></strong>：sensor、接收端這種中間元件。每個 subdev 有幾個 <span class="term" data-def="subdev 的接口。sink pad 收資料，source pad 送資料；兩個 pad 之間用 link 連起來，每個 pad 都有自己的格式設定。">pad</span>，pad 和 pad 用 link 接起來。</li>
-      <li><strong><span class="term" data-def="把整條 pipeline 的元件和連線畫成一張圖，讓使用者查詢、設定的 kernel 框架，裝置是 /dev/mediaN，工具是 media-ctl。">media controller</span></strong>：<code>/dev/mediaN</code>，把整張圖串起來，讓你查每個 pad 的格式。</li>
-    </ul>
+    <p><a href="../v4l2-driver/">上一篇</a>看過整條路：IMX219 把影像沿著 <span class="term" data-def="MIPI CSI-2。手機和嵌入式相機最常用的序列介面，資料切成一個個封包，在 1 到 4 條差動訊號線上傳。">CSI-2</span> 的線送出來，Pi 的接收端 unicam 收下，再用 <span class="term" data-def="Direct Memory Access。硬體自己把資料搬進記憶體，不經過 CPU。DMA 引擎通常要求每一段資料從對齊的位址開始。">DMA</span> 寫進記憶體，程式從 <code>/dev/video0</code> 拿到 buffer。中間的 sensor 和 unicam 是 subdev，各有幾個 <span class="term" data-def="subdev 的接口。sink pad 收資料，source pad 送資料；兩個 pad 之間用 link 連起來，每個 pad 都有自己的格式設定。">pad</span>，由 media controller 串成一張圖。</p>
     <p>每一段都要知道資料長什麼樣子，但三個地方在意的事不一樣，所以各有一套名字：</p>
   </section>
 
@@ -254,11 +249,12 @@ hexdump -C frame.raw | head</pre>
     <h2>結語</h2>
     <p>一份影像在 Linux 上有三套名字：CSI-2 線上的 DT 只講位元數和打包方式；pad 之間的 media bus code 加上了顏色排列和匯流排形狀；記憶體裡的 fourcc 決定 DMA 怎麼把位元放進 byte。接收端 driver 的格式表把三者對起來，而且同一個 DT 可以對到 packed 和 unpacked 兩種 fourcc。讀資料時永遠用 <code>bytesperline</code> 跳行，用 fourcc 的定義拆 bit。</p>
     <p>這一頁只用單一 plane 的 API 舉例。V4L2 另外有 <code>_MPLANE</code> 系列，讓 NV12M 這種格式的每個 plane 放在不同的 buffer。這裡也沒有談 Bayer 的 DPCM、A-law 壓縮格式、色彩空間和量化範圍（<code>colorspace</code>、<code>quantization</code> 欄位），以及平行匯流排的同步訊號。</p>
+    <p>下一篇<a href="../v4l2-capture/">從 /dev/video0 讀影像</a>站到程式這一側，<code>VIDIOC_S_FMT</code> 回填的 <code>bytesperline</code> 和 <code>sizeimage</code> 就是這一頁算的那兩個數字，REQBUFS 配給每塊 buffer 的大小也由它們決定。</p>
   </section>
 
   <div class="read-done" data-read-toggle></div>
 
-  <p class="foot">來源：Linux kernel 文件 Media Subsystem 的 Image Formats（pixfmt-v4l2、pixfmt-srggb10p、pixfmt-srggb12p、pixfmt-yuv-luma、pixfmt-packed-yuv、pixfmt-yuv-planar、pixfmt-z16）與 Media Bus Formats（subdev-formats）；<code>include/media/mipi-csi2.h</code>、<code>include/uapi/linux/videodev2.h</code>、<code>include/uapi/linux/media-bus-format.h</code>；<code>drivers/media/platform/broadcom/bcm2835-unicam.c</code>、<code>drivers/media/i2c/imx219.c</code>、<code>ov9282.c</code>、<code>ov5640.c</code>、<code>drivers/media/common/uvc.c</code>。以 Linux 6.12 為準。</p>
+  <p class="foot">來源：Linux kernel 文件 Media Subsystem 的 Image Formats（pixfmt-v4l2、pixfmt-srggb10p、pixfmt-srggb12p、pixfmt-yuv-luma、pixfmt-packed-yuv、pixfmt-yuv-planar、pixfmt-z16）與 Media Bus Formats（subdev-formats）；<code>include/media/mipi-csi2.h</code>、<code>include/uapi/linux/videodev2.h</code>、<code>include/uapi/linux/media-bus-format.h</code>；<code>drivers/media/platform/broadcom/bcm2835-unicam.c</code>、<code>drivers/media/i2c/imx219.c</code>、<code>ov9282.c</code>、<code>ov5640.c</code>、<code>drivers/media/common/uvc.c</code>。以 Linux v7.3 為準。</p>
 </main>
 
 <script>

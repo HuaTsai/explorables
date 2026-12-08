@@ -81,12 +81,6 @@ section { display: flex; flex-direction: column; gap: 0.75rem; }
 .mini-ladder i.gap { background: transparent; }
 .mini-ladder i.r { background: var(--right); opacity: 0.8; }
 .mini-ladder i.l { background: var(--left); opacity: 0.8; }
-.mini-pack { display: flex; gap: 0.2rem; width: 100%; padding: 0.35rem 0; }
-.mini-pack i { display: block; flex: 1; height: 1.1rem; border-radius: 1px; opacity: 0.75; }
-.mini-pack i.r { background: var(--right); }
-.mini-pack i.l { background: var(--left); }
-.mini-pack .low { flex: 1; display: flex; }
-.mini-pack .low i { border-radius: 0; }
 .mini-wire { display: flex; flex-direction: column; gap: 0.3rem; width: 100%; padding: 0.15rem 0; }
 .mini-wire .r { display: flex; gap: 0.12rem; }
 .mini-wire i { display: block; width: 0.62rem; height: 0.7rem; border-radius: 1px; background: var(--line); }
@@ -116,6 +110,11 @@ section { display: flex; flex-direction: column; gap: 0.75rem; }
 .mini-dds rect.r { stroke: var(--left); }
 .mini-dds path { fill: none; stroke: var(--right); stroke-width: 1.5; }
 .mini-dds path.d { stroke: var(--muted); stroke-dasharray: 3 3; }
+.mini-pipe { width: 100%; height: 3.4rem; }
+.mini-pipe rect { fill: var(--bg); stroke: var(--line); }
+.mini-pipe rect.r { stroke: var(--right); }
+.mini-pipe path { fill: none; stroke: var(--muted); stroke-width: 1.2; }
+.mini-pipe path.c { stroke: var(--right); stroke-width: 1.5; stroke-dasharray: 3 2; }
 </style>
 </head>
 <body>
@@ -204,20 +203,6 @@ section { display: flex; flex-direction: column; gap: 0.75rem; }
           <div class="text">
             <h3>GPU 記憶體階層逐步圖解</h3>
             <p>逐步執行一個 warp 的指令，看每次存取在 H100 晶片上走到 register、shared、L1、L2 還是 HBM，花了多少 cycle。可切換 H200，後面附 Blackwell 和 GB300 多了什麼。</p>
-          </div>
-        </a>
-      </li>
-      <li>
-        <a class="entry" href="v4l2-formats/">
-          <div class="glyph" aria-hidden="true">
-            <div class="mini-pack">
-              <i class="r"></i><i class="l"></i><i class="r"></i><i class="l"></i>
-              <span class="low"><i class="l"></i><i class="r"></i><i class="l"></i><i class="r"></i></span>
-            </div>
-          </div>
-          <div class="text">
-            <h3>V4L2 影像格式名稱怎麼讀</h3>
-            <p>從 V4L2 的 pipeline 講起，拆解 CSI-2 Data Type、media bus code、fourcc 三套名字。選一個格式，看它在記憶體裡每個 bit 怎麼排、一行和一張 frame 要幾個 byte。</p>
           </div>
         </a>
       </li>
@@ -345,6 +330,30 @@ section { display: flex; flex-direction: column; gap: 0.75rem; }
           <div class="text">
             <h3>IDL 與 protobuf：同一筆資料的兩種線上格式</h3>
             <p>DDS 的 OMG IDL 和 Google 的 protobuf 都是「一份定義檔、產生各語言的程式」。輸入同一筆訊息，左右比較 CDR 和 protobuf 編出來的每個 byte：對齊和 padding、varint、欄位編號，以及預設值不送。</p>
+          </div>
+        </a>
+      </li>
+    </ul>
+  </section>
+  <section>
+    <h2>影音與多媒體</h2>
+    <ul class="entries">
+      <li>
+        <a class="entry" href="ffmpeg/">
+          <div class="glyph" aria-hidden="true">
+            <svg class="mini-pipe" viewBox="0 0 120 54">
+              <rect class="r" x="2" y="8" width="20" height="14" rx="2"/>
+              <rect x="26" y="8" width="20" height="14" rx="2"/>
+              <rect x="50" y="8" width="20" height="14" rx="2"/>
+              <rect x="74" y="8" width="20" height="14" rx="2"/>
+              <rect class="r" x="98" y="8" width="20" height="14" rx="2"/>
+              <path d="M22 15 H26 M46 15 H50 M70 15 H74 M94 15 H98"/>
+              <path class="c" d="M12 22 V42 H108 V22"/>
+            </svg>
+          </div>
+          <div class="text">
+            <h3>FFmpeg 實務 <span class="badge outline">系列</span></h3>
+            <p>用 ffmpeg 轉檔、剪片段、壓縮、加濾鏡、合併和串流：先講命令的骨架，再從常見需求切入，把參數套進同一個骨架。</p>
           </div>
         </a>
       </li>

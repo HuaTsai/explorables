@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GMSL 相機與多相機同步</title>
+<meta name="description" content="車上的相機離電腦好幾公尺，還要好幾顆同時拍、和 LiDAR 對上時間。從一條同軸線上的 GMSL2 傳輸開始，一路看到 FSYNC、時間戳和 PTP。以 TIER IV C1 相機接 ADLINK RQX-59G（Jetson AGX Orin）為實例。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js"></script>
+<style>
+/* 這一頁特有的：系列目錄。 */
+.entries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); counter-reset: n; }
+.entries li { border-bottom: 1px solid var(--line); counter-increment: n; }
+.entry { display: flex; align-items: baseline; gap: 1rem; padding: 1.1rem 0; color: inherit; text-decoration: none; }
+.entry::before { content: counter(n, decimal-leading-zero); font-family: var(--font-mono); font-size: 0.85rem; color: var(--muted); flex: 0 0 2rem; }
+.entry:focus-visible { outline-offset: 4px; }
+.entry h2 { font-size: 1.1rem; line-height: 1.35; margin: 0; }
+.entry h2 .badge { margin-left: 0.3rem; vertical-align: 0.15em; }
+a.entry:hover h2 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.2em; }
+.entry p { margin: 0.25rem 0 0; color: var(--muted); font-size: 0.95rem; }
+.entry .text { flex: 1 1 16rem; min-width: 0; }
+.entry.todo h2 { color: var(--muted); }
+</style>
+</head>
+<body>
+<main class="page index">
+  <header>
+    <a class="back" href="../">← Explorables</a>
+    <h1><span class="mono">GMSL</span> 相機與多相機同步</h1>
+    <p class="lead">車上和機器人上的相機離電腦好幾公尺，常常一次接八顆，還要彼此同時拍、和 LiDAR 對上時間。這個系列從一條同軸線開始：影像、控制訊號、觸發脈衝和電源怎麼擠在同一條線上，再看差幾毫秒會造成什麼、怎麼用 FSYNC 讓多顆相機同時曝光、一張影像的時間戳從哪裡來，最後用 PTP 把相機和 LiDAR 對到同一個時鐘上。每篇跟著一件具體的事走一趟。</p>
+    <p class="read-progress" data-read-progress></p>
+  </header>
+  <section class="prose">
+    <h2>這個系列的約定</h2>
+    <ul>
+      <li><strong>實例</strong>：TIER IV C1 相機（Sony ISX021 sensor 加 MAX9295 串列器）接到 ADLINK RQX-59G（Jetson AGX Orin，板上有四顆 MAX9296 解串器）。driver 的行為以 TIER IV 開源的 <a href="https://github.com/tier4/tier4_automotive_hdr_camera">tier4_automotive_hdr_camera</a> v3.2.0 為準，文中的暫存器和 log 訊息都在這一版的原始碼裡核對過。</li>
+      <li><strong>只用公開資料</strong>：GMSL 晶片完整的暫存器手冊要和廠商簽保密協議才拿得到。這個系列只引用開源 driver 裡寫得出來的暫存器；driver 沒有替它命名、意思是從上下文推斷的，文中會明說是推斷。</li>
+      <li><strong>和其他系列的分工</strong>：kernel 怎麼用 device tree 找到硬體、kernel module 和 V4L2 driver 怎麼寫，留給 <a href="../linux-kernel/">Linux kernel 怎麼運作</a>；CSI-2 封包裡的 Data Type 和像素排法，見 <a href="../linux-kernel/v4l2-formats/">V4L2 影像格式</a>；融合演算法本身見 <a href="../lidar-camera-fusion/">LiDAR 與相機融合</a>。這裡只講相機到電腦之間的硬體和時間。</li>
+    </ul>
+  </section>
+  <ul class="entries">
+    <li>
+      <a class="entry" href="gmsl/">
+        <div class="text">
+          <h2>一張影像從相機走到 Jetson</h2>
+          <p>跟著兩顆相機從上電走到 <code>/dev/video0</code> 和 <code>/dev/video1</code>：GMSL2 串列器和解串器、同一個 I²C 位址的兩顆 sensor 怎麼分開、兩路影像怎麼靠 virtual channel 擠進同一個 CSI port。</p>
+        </div>
+      </a>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>差幾毫秒會怎樣 <span class="badge outline">待寫</span></h2>
+          <p>車速、rolling shutter 和相機之間的時間差，各自讓多相機拼接和 LiDAR 投影偏掉多少。先把誤差算出來，再決定同步要做到多準。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>FSYNC：讓多顆相機同時曝光 <span class="badge outline">待寫</span></h2>
+          <p>free-run 和觸發模式的差別，shutter sync 和 readout sync 各自對齊了什麼，以及觸發脈衝怎麼從 FPGA 經過解串器、同軸線的反向通道送到 sensor。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>一張影像的時間戳從哪裡來 <span class="badge outline">待寫</span></h2>
+          <p>VI 在 frame start 打下的時間戳、曝光中心和讀出之間差了多少、<code>CLOCK_MONOTONIC</code> 和系統時間怎麼換算，以及 ROS 2 訊息裡的 stamp 該填哪一個。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>PTP 與觸發相位：對上 LiDAR <span class="badge outline">待寫</span></h2>
+          <p>用 PTP 讓 Jetson 和 LiDAR 共用一個時鐘，再在每秒的固定相位送出觸發，讓 LiDAR 掃過相機視野中央的那一刻正好在曝光。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>在 Jetson 上裝起來 <span class="badge outline">待寫</span> <span class="badge outline">調研</span></h2>
+          <p>NVIDIA、載板廠和相機廠各自負責哪一段，為什麼支援清單是「載板乘以 BSP 版本」，以及 driver 套件裝下去時改了系統的哪些地方。</p>
+        </div>
+      </div>
+    </li>
+  </ul>
+</main>
+</body>
+</html>

@@ -202,7 +202,7 @@ table.cmp { min-width: 34rem; }
     <p>兩種呼叫最大的差別在於<strong>搬了什麼</strong>：</p>
     <ul>
       <li><code>read()</code> 由 kernel 把資料本身複製進你的 buf。檔案 4 KB 就複製 4 KB。</li>
-      <li>相機的 <code>VIDIOC_DQBUF</code> 只複製 88 bytes 的 <code>struct v4l2_buffer</code>，告訴你「第幾塊 buffer 好了、多長、什麼時候拍的」。影像本身是 DMA 直接寫進一塊程式事先用 <code>mmap</code> 對應好的記憶體，一個像素都沒有經過 CPU 複製。每秒幾十張、每張幾 MB 的影像，這個差別就很重要。影像在那塊記憶體裡怎麼排，可以看<a href="../../v4l2-formats/">V4L2 影像格式</a>那一頁。</li>
+      <li>相機的 <code>VIDIOC_DQBUF</code> 只複製 88 bytes 的 <code>struct v4l2_buffer</code>，告訴你「第幾塊 buffer 好了、多長、什麼時候拍的」。影像本身是 DMA 直接寫進一塊程式事先用 <code>mmap</code> 對應好的記憶體，一個像素都沒有經過 CPU 複製。每秒幾十張、每張幾 MB 的影像，這個差別就很重要。影像在那塊記憶體裡怎麼排，可以看系列後面的<a href="../v4l2-formats/">V4L2 影像格式名稱怎麼讀</a>。</li>
     </ul>
     <p><code>copy_to_user</code> 和一般的 <code>memcpy</code> 不同，它要假設目的地可能是壞的：還沒對應實體記憶體、已經被釋放，甚至是程式故意亂填的。碰到這種位址，CPU 會觸發 page fault，kernel 查一張例外表，發現出事的是 <code>copy_to_user</code> 裡的指令，就改成讓它回傳錯誤，而不是把整個 kernel 弄當。workbench 的「傳 kernel 位址當 buf」情境更早就被擋下：<code>access_ok</code> 一看位址落在 kernel 的範圍，連複製都不試。<span class="sn">arm64 還多一層保護：PAN（Privileged Access Never）讓 kernel 平常連讀 user 的記憶體都會出錯，<code>copy_to_user</code> 改用 <code>sttr</code> 這類「以 EL0 的權限存取」的指令。x86-64 的對應功能叫 SMAP。這樣 kernel 的 bug 就比較難被騙去讀寫 user 的資料。</span></p>
   </section>

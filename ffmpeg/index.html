@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FFmpeg 實務</title>
+<meta name="description" content="用 ffmpeg 處理影片和聲音：先講命令的骨架，再從轉檔、剪片段、壓縮、濾鏡、合併、串流這些常見需求切入，把參數套進同一個骨架。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js"></script>
+<style>
+/* 這一頁特有的：系列目錄。 */
+.entries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); counter-reset: n; }
+.entries li { border-bottom: 1px solid var(--line); counter-increment: n; }
+.entry { display: flex; align-items: baseline; gap: 1rem; padding: 1.1rem 0; color: inherit; text-decoration: none; }
+.entry::before { content: counter(n, decimal-leading-zero); font-family: var(--font-mono); font-size: 0.85rem; color: var(--muted); flex: 0 0 2rem; }
+.entry:focus-visible { outline-offset: 4px; }
+.entry h2 { font-size: 1.1rem; line-height: 1.35; margin: 0; }
+.entry h2 .badge { margin-left: 0.3rem; vertical-align: 0.15em; }
+a.entry:hover h2 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.2em; }
+.entry p { margin: 0.25rem 0 0; color: var(--muted); font-size: 0.95rem; }
+.entry .text { flex: 1 1 16rem; min-width: 0; }
+.entry.todo h2 { color: var(--muted); }
+</style>
+</head>
+<body>
+<main class="page index">
+  <header>
+    <a class="back" href="../">← Explorables</a>
+    <h1>FFmpeg 實務</h1>
+    <p class="lead">用 ffmpeg 轉檔、剪片段、壓縮、加濾鏡、合併和串流。第一篇講命令的骨架：資料怎麼流、選項屬於哪個檔案、輸出檔裡放哪幾條 stream。後面每篇從一個常見需求切入，把那個需求的參數套進同一個骨架，越後面越進階。命令都在 ffmpeg 9.1 實際跑過，和 Ubuntu 22.04 內建的 4.4.2 不同的地方另外註明。</p>
+    <p class="read-progress" data-read-progress></p>
+  </header>
+  <ul class="entries">
+    <li>
+      <a class="entry" href="command/">
+        <div class="text">
+          <h2>一條 ffmpeg 命令怎麼讀</h2>
+          <p>資料從 demux、decode、filter、encode 到 mux 的五個階段，選項屬於它後面的那個檔案，沒寫 <code>-map</code> 時怎麼自動挑 stream。輸入任何一條命令，逐步看 ffmpeg 怎麼讀它。</p>
+        </div>
+      </a>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>剪片段 <span class="badge outline">待寫</span></h2>
+          <p><code>-ss</code>、<code>-to</code>、<code>-t</code> 放在 <code>-i</code> 前後的差別；copy 為什麼常常切不準，快速切和精準切怎麼選。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>畫質和檔案大小 <span class="badge outline">待寫</span></h2>
+          <p>CRF、bitrate、preset 怎麼取捨，以及 <code>yuv420p</code>、<code>+faststart</code> 這些讓檔案到處都能播的設定。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>濾鏡 <span class="badge outline">待寫</span></h2>
+          <p><code>-vf</code> 和 <code>-filter_complex</code> 的語法，scale、crop、pad、fps、overlay，以及用 <code>-map</code> 接濾鏡的輸出。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>音訊 <span class="badge outline">待寫</span></h2>
+          <p>抽出、轉檔、取樣率和聲道、音量標準化、混音。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>合併與切段 <span class="badge outline">待寫</span></h2>
+          <p>concat 的三種做法各適合什麼情況，以及把長片切成固定長度的段落。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>時間戳和幀率 <span class="badge outline">待寫</span></h2>
+          <p>pts 和 timebase、VFR 轉 CFR、<code>setpts</code>，影音不同步時從哪裡查。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>字幕、metadata、章節 <span class="badge outline">待寫</span></h2>
+          <p>字幕燒進畫面或放成獨立的 stream；語言、default 標記和章節怎麼寫。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>硬體加速 <span class="badge outline">待寫</span></h2>
+          <p>用 NVENC、VAAPI 解碼和編碼；frame 留在 GPU 上時，濾鏡要怎麼接。</p>
+        </div>
+      </div>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>擷取與串流 <span class="badge outline">待寫</span></h2>
+          <p>從 V4L2 相機錄影、收 RTSP、推低延遲串流。</p>
+        </div>
+      </div>
+    </li>
+  </ul>
+</main>
+</body>
+</html>

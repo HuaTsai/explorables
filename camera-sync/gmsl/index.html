@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一張影像從相機走到 Jetson</title>
+<meta name="description" content="跟著兩顆 TIER IV C1 相機從上電走到 /dev/video0 和 /dev/video1：GMSL2 串列器和解串器、同一個 I²C 位址的兩顆 sensor 怎麼分開、兩路影像怎麼靠 virtual channel 擠進同一個 CSI port。以 ADLINK RQX-59G 和 TIER IV driver v3.2.0 為例。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
+<style>
+/* Layout: one reading column. Step-by-step workbench: scenario presets, the stepper, then three panels:
+   the step list (highlighted per step, unused steps dimmed), the wiring of one deserializer channel
+   (current chips marked, touched chips tinted, failed chips in --miss, absent camera dashed) with the
+   I2C traffic of this step under it, and the state table (links, addresses, video routing). */
+table.cmp { min-width: 34rem; }
+
+.work.gm { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 0.9fr); }
+.work.gm .pseudo .pl { white-space: pre-wrap; padding-left: calc(0.3rem + 4ch); text-indent: -4ch; }
+.work.gm .pseudo .pl.cm { opacity: 0.45; }
+
+.wiring { display: grid; grid-template-columns: 1fr 1fr; gap: 0.3rem 0.5rem; padding: 0.6rem; }
+.wiring .full { grid-column: 1 / -1; }
+.chip { border: 1px solid var(--line); border-radius: 3px; padding: 0.25rem 0.5rem; font-size: 0.8rem; line-height: 1.4; }
+.chip .nm { font-weight: 700; }
+.chip .sub { display: block; font-family: var(--font-mono); font-size: 0.7rem; color: var(--muted); overflow-wrap: anywhere; }
+.chip.seen { border-color: var(--hit); background: var(--hit-soft); }
+.chip.cur { border-color: var(--ink); background: var(--mark); }
+.chip.cur .sub { color: var(--ink); }
+.chip.bad { border-color: var(--miss); background: var(--miss-soft); }
+.chip.off { border-style: dashed; opacity: 0.45; }
+.wire { text-align: center; font-family: var(--font-mono); font-size: 0.66rem; color: var(--muted); line-height: 1.2; }
+.wire.off { opacity: 0.4; }
+.tx { margin: 0; padding: 0.5rem 0.75rem; font-family: var(--font-mono); font-size: 0.72rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 2.5em; }
+
+.regs { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.2rem 0.6rem; margin: 0; padding: 0.6rem 0.75rem; font-size: 0.78rem; align-items: baseline; }
+.regs dt { color: var(--muted); }
+.regs dd { margin: 0; padding: 0 0.3rem; border-radius: 3px; font-family: var(--font-mono); font-size: 0.72rem; overflow-wrap: anywhere; }
+.regs dd.chg { background: var(--hit-soft); }
+.regs dd.bad { background: var(--miss-soft); }
+.regs .grp { grid-column: 1 / -1; margin-top: 0.3rem; font-size: 0.7rem; color: var(--muted); border-bottom: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← GMSL 相機與多相機同步</a>
+    <h1>一張影像從相機走到 <span class="mono">Jetson</span></h1>
+    <p class="lead">把兩顆 C1 相機的同軸線插上 RQX-59G、開機，<code>/dev/video0</code> 和 <code>/dev/video1</code> 就出現了。中間 driver 要做的事，大半是在解決一個問題：兩顆一模一樣的相機，連 I²C 位址都一樣，電腦要怎麼分得出誰是誰。這一篇跟著兩顆相機從上電走到開始送影像，看清楚一條同軸線上跑了哪些東西、位址怎麼被改開、兩路影像怎麼擠進同一個 CSI port。</p>
+  </header>
+
+  <section class="prose">
+    <h2>CSI-2 只走得了幾十公分</h2>
+    <p>相機 sensor 輸出影像用的是 <span class="term" data-def="MIPI Camera Serial Interface 2。手機和嵌入式系統裡 sensor 接處理器最常見的介面：幾對差動訊號線（lane）加一對時脈線，影像切成封包一行一行送。">MIPI CSI-2</span>：幾對高速差動訊號線，設計給手機裡 sensor 到處理器那幾公分的走線。拉長到車頂或車尾的幾公尺，訊號就撐不住了，也沒辦法順便送電和控制訊號。</p>
+    <p>車用相機的做法是在兩端各加一顆轉換晶片，合稱 <span class="term" data-def="Serializer／Deserializer。發送端把多條平行或多 lane 的訊號串成一條高速序列訊號，接收端再還原回來。">SerDes</span>：</p>
+    <ul>
+      <li><strong>串列器</strong>（serializer）裝在相機裡，接收 sensor 的 CSI-2，打包成一條高速序列訊號送上同軸線。C1 用的是 MAX9295。</li>
+      <li><strong>解串器</strong>（deserializer）裝在電腦那一側的載板上，把序列訊號還原成 CSI-2，交給處理器。RQX-59G 上是 MAX9296，一顆可以接兩條同軸線。</li>
+    </ul>
+    <p>對 Jetson 來說，解串器吐出來的就是普通的 CSI-2，好像 sensor 直接接在板子上。這套協定叫 <span class="term" data-def="Gigabit Multimedia Serial Link。Maxim 開發、現屬 Analog Devices 的車用 SerDes 協定。GMSL2 是目前主流的一代。TI 的同類產品叫 FPD-Link。">GMSL</span>，這裡用的是第二代 GMSL2。<span class="sn">GMSL2 正向（相機到電腦）的速率是 6 Gbps，也可以設成 3 Gbps；反向是 187.5 Mbps。這兩個數字來自 ADI 的公開產品資料，TIER IV 的 driver 沒有設定速率，用的是晶片的預設值。</span></p>
+  </section>
+
+  <section class="prose">
+    <h2>一條線上跑四種東西</h2>
+    <p>同軸線只有一條芯線，但上面同時跑四種東西，兩個方向都有：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>內容</th><th>方向</th><th>C1 在 RQX-59G 上的實際用法</th></tr></thead>
+      <tbody>
+        <tr><td class="name">影像</td><td>相機 → 電腦</td><td>YUV422 8-bit（CSI-2 Data Type <code>0x1E</code>），1920×1280</td></tr>
+        <tr><td class="name">I²C 控制</td><td>雙向</td><td>Orin 對解串器下的 I²C 指令，經過反向通道轉送到相機端的串列器、sensor</td></tr>
+        <tr><td class="name">GPIO</td><td>雙向</td><td>FSYNC 觸發脈衝：解串器的 MFP0 → 串列器的 MFP3 → sensor</td></tr>
+        <tr><td class="name">電源</td><td>電腦 → 相機</td><td>載板經同軸線送電給相機（Power over Coax），每兩顆相機一顆 MAX20089 保護晶片</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>所以相機只要一條線，不需要另外拉電源線和控制線。代價是這條線一插上就帶電：系統開著時插拔同軸線，可能燒壞兩端的晶片，一律先關機再接線。<span class="sn">device tree 裡每顆相機都指向一顆 MAX20089（<code>nvidia,cam-power-protector</code>），但 TIER IV 這個 repo 裡沒有操作它的程式碼，供電由載板自己處理。</span>這一篇只看前兩種：影像和 I²C。GPIO 轉送的 FSYNC 留到 FSYNC 那一篇。</p>
+  </section>
+
+  <section class="prose">
+    <h2>RQX-59G 上的接法</h2>
+    <p>RQX-59G 有八個相機接頭，背後是四顆 MAX9296，每顆接兩顆相機，兩個輸入叫 <span class="term" data-def="MAX9296 有兩個 GMSL2 輸入，分別叫 link A 和 link B，各接一條同軸線、一顆相機。">link A 和 link B</span>。四顆解串器都掛在 Orin 的同一個 I²C 控制器（<code>c250000</code>，Linux 裡的 i2c-7），中間隔一顆 TCA9546 I²C mux：</p>
+<pre class="code">Orin I²C 控制器 c250000（i2c-7）
+└─ TCA9546 mux @0x70
+   ├─ 通道 0（bus 9）：MAX9296 @0x48 ─ link A：相機 1　link B：相機 2
+   ├─ 通道 1（bus 10）：MAX9296 @0x48 ─ link A：相機 3　link B：相機 4
+   ├─ 通道 2（bus 11）：MAX9296 @0x48 ─ link A：相機 5　link B：相機 6
+   └─ 通道 3（bus 12）：MAX9296 @0x48 ─ link A：相機 7　link B：相機 8
+
+每顆 MAX9296 的 CSI port A（4 lanes）→ Orin NVCSI 的 port 0、2、4、6</pre>
+    <p>這張圖已經是「位址撞在一起」問題的第一個解法。四顆 MAX9296 的 I²C 位址都是 <code>0x48</code>，同一條 bus 上放不下，所以用 mux 把它們拆到四條獨立的 bus 上。Linux 的 mux driver 會把每個通道登記成一條新的 bus（9 到 12），程式對 bus 9 說話時，driver 先把 mux 切到通道 0。</p>
+    <p>但每顆解串器後面那兩顆相機，還是在同一條 bus 上，而且兩顆相機裡的晶片一模一樣：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>晶片</th><th>出廠的 I²C 位址</th><th>link A 的相機</th><th>link B 的相機</th></tr></thead>
+      <tbody>
+        <tr><td class="name">MAX9296 解串器</td><td class="num"><code>0x48</code></td><td colspan="2">只有一顆，不用改</td></tr>
+        <tr><td class="name">MAX9295 串列器</td><td class="num"><code>0x62</code></td><td>改成 <code>0x42</code></td><td>改成 <code>0x60</code></td></tr>
+        <tr><td class="name">ISX021 sensor</td><td class="num"><code>0x1a</code></td><td>別名 <code>0x1d</code></td><td>別名 <code>0x1e</code></td></tr>
+        <tr><td class="name">EEPROM（只有 MP 版相機有）</td><td class="num"><code>0x54</code></td><td>別名 <code>0x55</code></td><td>別名 <code>0x56</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>串列器的位址可以直接改寫，改了就是新位址。sensor 和 EEPROM 的位址改不了，所以用另一招：在串列器裡設 <span class="term" data-def="串列器收到要送往某個「別名」位址的 I²C 交易時，把位址換成實體位址再送給相機裡的晶片。兩顆實體位址相同的 sensor，可以因此在電腦這一側有不同的位址。">I²C 位址轉換</span>。link A 的串列器收到給 <code>0x1d</code> 的交易，就把位址換成 <code>0x1a</code> 送給自己的 sensor；link B 的串列器只認 <code>0x1e</code>。從 Orin 看過去，兩顆 sensor 就是 bus 9 上的 <code>0x1d</code> 和 <code>0x1e</code>，不會撞。</p>
+    <p>難的是改位址那一刻。兩顆串列器上電時都在 <code>0x62</code>，對 <code>0x62</code> 下一個「把位址改成 <code>0x42</code>」，兩顆會一起改。driver 的解法是先關掉 link B，只讓 link A 的串列器聽得到，把它改走以後，再打開兩條 link。這時留在 <code>0x62</code> 的只剩 link B 那一顆。</p>
+    <p>這些位址都寫在 <span class="term" data-def="開機時描述板子上有哪些硬體、接在哪裡的資料結構。TIER IV 的套件會產生一份 overlay，把 mux、解串器、串列器、sensor 和它們的位址加進 Jetson 原本的 device tree。">device tree overlay</span> 裡。kernel 怎麼讀 device tree、怎麼依 <code>compatible</code> 找到 driver，見 Linux kernel 系列的「kernel 怎麼知道有哪些硬體」。</p>
+  </section>
+
+  <section class="prose">
+    <h2>整條路寫成步驟</h2>
+    <p>下面是 TIER IV driver 設定一顆相機、再開始串流的流程。前 8 步在開機載入 driver 時做，每顆相機各跑一次；後 4 步在程式打開 <code>/dev/video0</code> 開始串流時做。<span class="sn">四個 module 的載入順序由 <code>MODULE_SOFTDEP</code> 保證：<code>tier4_max9296</code>、<code>tier4_max9295</code>、<code>tier4_fpga</code> 先載入。但它們的 probe 只登記自己，不碰硬體；所有 I²C 動作都在 ISX021 的 probe 裡進行（<code>tier4_isx021_gmsl_serdes_setup</code>）。</span></p>
+<pre class="code">1   driver 載入，ISX021 的 probe 依 device tree 設定這一顆相機
+2   經 I²C mux 選到這顆解串器所在的通道
+3   解串器只開這顆相機的 link，等 link lock
+4   讀 EEPROM 的實體位址 0x54，判斷是不是 MP 版相機
+5   把串列器從出廠的 0x62 改成自己的位址
+6   在串列器設定 I²C 位址轉換：sensor 和 EEPROM 的別名
+7   用別名讀 sensor ID，確認相機的種類
+8   解串器打開兩條 link（splitter mode），確認 lock
+9   串流開始：串列器把影像放進一條 pipe，標上 stream ID
+10  解串器把 pipe 接到 CSI port，改寫 virtual channel
+11  設定 FSYNC 的 GPIO 轉送：解串器 MFP0 → 串列器 MFP3
+12  解串器開始輸出，NVCSI 依 virtual channel 分流給 VI</pre>
+  </section>
+
+  <section class="bench" aria-label="逐步執行">
+    <div class="row presets" id="presets"><span class="lbl">情境</span></div>
+
+    <div class="row">
+      <div class="controls" data-stepper>
+        <button type="button" data-step="reset">重來</button>
+        <button type="button" data-step="prev">上一步</button>
+        <button type="button" data-step="next" class="primary">下一步</button>
+        <button type="button" data-step="play">播放</button>
+        <input type="range" min="0" max="0" value="0" aria-label="步驟">
+        <span class="count"></span>
+      </div>
+    </div>
+
+    <div class="row work gm">
+      <div class="panel">
+        <div class="panel-head"><span>步驟</span><span class="sub">淡色是這個情境用不到的</span></div>
+        <pre class="pseudo" id="pseudo"></pre>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>mux 通道 0 的接線</span><span class="sub">綠色是碰過的，紅色是沒回應</span></div>
+        <div class="wiring" id="wiring"></div>
+        <div class="panel-head"><span>這一步在線上的交易</span></div>
+        <pre class="tx" id="tx"></pre>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>狀態</span></div>
+        <dl class="regs" id="regs"></dl>
+      </div>
+    </div>
+
+    <div class="row"><p class="say" id="say" aria-live="polite"></p></div>
+  </section>
+
+  <section class="prose">
+    <h2>位址轉換在線上長什麼樣子</h2>
+    <p>workbench 的「開機」情境裡，第 6 步寫進 link A 串列器的四個值是：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>暫存器</th><th>寫入的值</th><th>意思</th></tr></thead>
+      <tbody>
+        <tr><td class="num"><code>0x0044</code></td><td class="num"><code>0x3a</code></td><td>別名 <code>0x1d</code>：Orin 這一側用的位址</td></tr>
+        <tr><td class="num"><code>0x0045</code></td><td class="num"><code>0x34</code></td><td>實體 <code>0x1a</code>：sensor 真正的位址</td></tr>
+        <tr><td class="num"><code>0x0042</code></td><td class="num"><code>0xaa</code></td><td>EEPROM 的別名 <code>0x55</code></td></tr>
+        <tr><td class="num"><code>0x0043</code></td><td class="num"><code>0xa8</code></td><td>EEPROM 的實體位址 <code>0x54</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>每個值都是位址左移一位：<code>0x1d &lt;&lt; 1 = 0x3a</code>。I²C 的位址是 7 bit，送上線時接在一個讀寫 bit 前面，湊成一個 byte，晶片的暫存器裡存的就是這個 8-bit 的樣子。所以 datasheet 和 driver 裡常常同一個位址有兩種寫法，<code>0x42</code> 和 <code>0x84</code> 是同一顆串列器。<span class="sn">TIER IV 的 driver 把這幾個暫存器叫 <code>MAX9295_I2C2_ADDR</code> 到 <code>MAX9295_I2C5_ADDR</code>，沒有說明哪個是來源、哪個是目的地。表裡「別名」和「實體」的分法是從寫入的值推斷的。</span></p>
+    <p>位址轉換只在相機那一側發生。Orin 送出「讀 <code>0x1d</code>」，解串器把這筆交易經過反向通道送給兩條 link 上的串列器。link A 的串列器有一條 <code>0x1d → 0x1a</code> 的規則，就換成 <code>0x1a</code> 送給自己的 sensor；link B 的串列器只有 <code>0x1e → 0x1a</code>，這筆交易和它無關。</p>
+    <p>沒設轉換的位址會原封不動地往相機送，這正是第 4 步能直接讀 <code>0x54</code> 的原因，也是一個陷阱。兩條 link 都打開以後，讀 <code>0x54</code> 會同時送到兩顆相機，另一顆相機的 EEPROM 也會回應。所以第二顆相機的 probe 讀到 EEPROM 時，driver 會先比對內容，確認不是第一顆相機的才採信，log 裡會看到 <code>EEPROM read belongs to the camera on the other link; ignoring it</code>。</p>
+  </section>
+
+  <section class="prose">
+    <h2>兩路影像擠進一個 CSI port</h2>
+    <p>一顆 MAX9296 收兩顆相機的影像，但只用一個 4-lane 的 CSI port 送進 Orin。兩路影像在同一組線上交錯送出，接收端要靠 <span class="term" data-def="CSI-2 封包標頭裡的一個欄位，標明這個封包屬於哪一路影像。同一組 lane 上可以交錯送多路影像，接收端依這個欄位分開。">virtual channel</span> 分開。CSI-2 每個封包的第一個 byte 叫 Data Identifier，高 2 bit 是 virtual channel，低 6 bit 是 Data Type：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th>Data Identifier</th><th>VC（bit 7–6）</th><th>Data Type（bit 5–0）</th></tr></thead>
+      <tbody>
+        <tr><td class="name">link A 相機的影像</td><td class="num"><code>0x1E</code></td><td class="num">0</td><td class="num"><code>0x1E</code>：YUV422 8-bit</td></tr>
+        <tr><td class="name">link B 相機的影像</td><td class="num"><code>0x5E</code></td><td class="num">1</td><td class="num"><code>0x1E</code>：YUV422 8-bit</td></tr>
+        <tr><td class="name">link B 的 frame start</td><td class="num"><code>0x40</code></td><td class="num">1</td><td class="num"><code>0x00</code>：Frame Start</td></tr>
+        <tr><td class="name">link B 的 frame end</td><td class="num"><code>0x41</code></td><td class="num">1</td><td class="num"><code>0x01</code>：Frame End</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>兩顆 sensor 送出來的封包一模一樣，都是 VC0。改寫發生在解串器：driver 在 MAX9296 的 pipe 對應表裡寫下「來源 Data Type <code>0x1E</code> → 目的 <code>0x1E | (vc &lt;&lt; 6)</code>」，frame start、frame end 也照樣改，所以 link B 的每一個封包出了解串器都變成 VC1。<span class="sn">CSI-2 原本只有 2 bit 的 virtual channel，最多 4 路；較新的 CSI-2 版本加了擴充 bit，可以到 16 路。這裡兩路用不到。</span>這張對應表的位址也和 Data Identifier 的格式對得上：driver 寫的 DST 值就是整個 Data Identifier byte。</p>
+    <p>在這之前還有一層：影像在同軸線上走的不是 CSI-2 封包，而是 GMSL 自己的封包，串列器把它們放進編號的 pipe，再標上 <span class="term" data-def="GMSL 封包裡標示「這是哪一路資料」的編號。解串器的每條 pipe 設定要收哪一個 stream ID。">stream ID</span>。link A 的影像走串列器的 pipe Z、stream ID 2，link B 走 pipe U、stream ID 3。解串器的 pipe X 設成只收 stream ID 2，pipe Y 只收 3，各自再套上自己的 VC 對應。開始串流的最後一步就是寫這兩個「收哪個 ID」的暫存器；停止串流時寫回 0，影像就斷了。</p>
+    <p>到了 Orin，NVCSI 依 virtual channel 把封包分給兩個 VI channel，各寫進自己的 buffer，於是一個 CSI port 生出 <code>/dev/video0</code> 和 <code>/dev/video1</code>。每顆 sensor 的 device tree 節點都寫了自己的 <code>vc-id</code>，VI 就是靠這個把 <code>(CSI port, VC)</code> 對到一個 video 裝置。封包裡的 Data Type 和像素怎麼排，見 <a href="../../linux-kernel/v4l2-formats/">V4L2 影像格式</a>；那一頁略過的 virtual channel，就是這裡講的這一層。</p>
+  </section>
+
+  <section class="prose">
+    <h2>頻寬夠不夠</h2>
+    <p>兩顆相機共用一個 CSI port，算一下會不會塞：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>項目</th><th>算法</th><th>結果</th></tr></thead>
+      <tbody>
+        <tr><td class="name">一顆 C1 的影像</td><td>1920 × 1280 像素 × 16 bit × 30 fps</td><td class="num">1.18 Gbps</td></tr>
+        <tr><td class="name">一條 GMSL2 正向通道</td><td>晶片規格</td><td class="num">6 Gbps</td></tr>
+        <tr><td class="name">兩顆相機加起來</td><td>1.18 × 2</td><td class="num">2.36 Gbps</td></tr>
+        <tr><td class="name">MAX9296 的 CSI port</td><td>4 lanes × 2.5 Gbps</td><td class="num">10 Gbps</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>YUV422 每個像素平均 16 bit。兩邊都還有很大的餘裕，這也是 driver 可以把八顆相機都設成 30 fps 的原因。<span class="sn">每條 lane 2.5 Gbps 來自 driver 設定的常數 <code>MAX9296_PHY1_CLK_2500MHZ</code>；RQX-59G 和其他非 Xavier 的平台都用這個值。</span>真正會先碰到上限的通常是 Orin 端：八路 1920×1280 加起來接近 10 Gbps，還要經過記憶體、ISP 或編碼器，這是另一個題目。</p>
+  </section>
+
+  <section class="prose">
+    <h2>失敗時 log 會說什麼</h2>
+    <p>workbench 的兩個失敗情境，對應到 dmesg 裡的這幾種訊息。訊息都是從 driver 原始碼抄出來的：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>情況</th><th>log 裡會看到</th><th>表示</th></tr></thead>
+      <tbody>
+        <tr><td class="name">link 等不到 lock</td><td><code>GMSL link lock timeout (val=0x..). Proceeding anyway.</code></td><td>同軸線沒接、接觸不良，或相機沒有電。driver 只警告，繼續往下試</td></tr>
+        <tr><td class="name">串列器不回應</td><td><code>Max9295 I2C write failed Reg at 0x0000:[0x84].</code><br><code>Ser device not found</code></td><td>對 <code>0x62</code> 下的改位址指令沒人 ACK，這個 link 後面沒有相機</td></tr>
+        <tr><td class="name">整顆相機放棄</td><td><code>Setup for GMSL Serializer failed.</code><br><code>Detection for ISX021 sensor failed.</code></td><td>這顆相機的 probe 失敗，不會產生 video 裝置；同一顆解串器的另一顆相機不受影響</td></tr>
+        <tr><td class="name">設定完卻掉了 lock</td><td><code>max9296 link still not locked, retry n/5</code><br><code>GMSL link never locked after 5 retries.</code></td><td>線路不穩，訊號品質不夠</td></tr>
+        <tr><td class="name">成功</td><td><code>Detected TIER IV standard (C1) camera</code><br><code>Detected ISX021 sensor.</code></td><td>這顆相機設定完成</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>相機沒接時，driver 只在 probe 的那一刻試一次，之後不會再試。所以先接線再開機；開機後才補接的相機，要重新載入 driver 或重開機才會出現。<span class="sn">TIER IV 的 repo 裡有一個實驗性的熱插拔腳本（<code>scripts/common/hotplug/</code>），用 dtbocfg 在執行中套用 overlay、重新 probe。但它不改變「通電時不要插拔同軸線」這條規則。</span></p>
+    <p>要在自己的機器上看，driver 裝好、相機接上後，可以用這幾個指令：</p>
+<pre class="code">$ sudo dmesg | grep -iE 'max929|isx021|gmsl'      # 每顆相機的 probe 過程
+$ i2cdetect -l | grep mux                          # mux 拆出來的 bus 9 到 12
+$ v4l2-ctl --list-devices                          # 產生了哪些 video 裝置</pre>
+    <p>這台 RQX-59G 撰寫時還沒裝 driver，所以這裡不附輸出。可以先拿 workbench 裡每一步的說明，對照實際的 dmesg。</p>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>GMSL2 把 CSI-2 拉長成一條同軸線，線上同時跑影像、I²C、GPIO 和電源。driver 大部分的工作是在處理「同樣的相機有同樣的位址」：解串器之間用 I²C mux 分到不同的 bus；串列器先只開一條 link 再改位址；sensor 和 EEPROM 改不了位址，就在串列器裡設位址轉換。影像那一側也是同一個問題，兩顆 sensor 都送 VC0，由解串器改寫成 VC0 和 VC1，Orin 才能從同一個 CSI port 分出兩個 video 裝置。</p>
+    <p>這一頁沒有談同軸線上的 GPIO 怎麼把 FSYNC 送到 sensor（第 11 步只是把路接好），也沒有談影像進了 VI 之後的時間戳。這兩件事是後面幾篇的主題。kernel 這一側怎麼依 device tree 呼叫 probe、V4L2 driver 怎麼把 sensor 包成 subdev，見 Linux kernel 系列。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+
+  <p class="foot">來源：TIER IV tier4_automotive_hdr_camera v3.2.0 原始碼（<code>src/tier4-camera-gmsl/tier4-isx021.c</code>、<code>tier4-max9295.c</code>、<code>tier4-max9296.c</code>、<code>tier4-gmsl-link.h</code>；<code>tools/dts_generator/make_overlay_dts_roscube-orin.py</code>、<code>dts_generator/camera.py</code>、<code>gmsl.py</code>）；Analog Devices MAX9295A、MAX9296A 公開產品資料；MIPI CSI-2 的封包標頭格式（Data Identifier）。</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+const RULES = [
+  'driver 載入，ISX021 的 probe 依 device tree 設定這一顆相機',
+  '經 I²C mux 選到這顆解串器所在的通道',
+  '解串器只開這顆相機的 link，等 link lock',
+  '讀 EEPROM 的實體位址 0x54，判斷是不是 MP 版相機',
+  '把串列器從出廠的 0x62 改成自己的位址',
+  '在串列器設定 I²C 位址轉換：sensor 和 EEPROM 的別名',
+  '用別名讀 sensor ID，確認相機的種類',
+  '解串器打開兩條 link（splitter mode），確認 lock',
+  '串流開始：串列器把影像放進一條 pipe，標上 stream ID',
+  '解串器把 pipe 接到 CSI port，改寫 virtual channel',
+  '設定 FSYNC 的 GPIO 轉送：解串器 MFP0 → 串列器 MFP3',
+  '解串器開始輸出，NVCSI 依 virtual channel 分流給 VI',
+];
+
+const SCENES = [
+  { key: 'boot', label: '開機：兩顆相機都接上' },
+  { key: 'stream', label: '開始串流' },
+  { key: 'nob', label: 'link B 沒接相機' },
+  { key: 'none', label: '兩條 link 都沒接' },
+];
+
+const state = { scene: 'boot', trace: [], k: 0 };
+
+function fresh() {
+  return {
+    mux: '—', linkA: '關', linkB: '關', split: '關',
+    serA: '0x62（出廠）', serB: '0x62（出廠）',
+    senA: '0x1a，沒有別名', senB: '0x1a，沒有別名',
+    camA: '還不知道', camB: '還不知道',
+    pipeA: '—', pipeB: '—', dev: '—', fsync: '—',
+  };
+}
+
+function afterBoot() {
+  return {
+    mux: '通道 0（bus 9）', linkA: 'lock', linkB: 'lock', split: '開',
+    serA: '0x42', serB: '0x60',
+    senA: '0x1a，別名 0x1d', senB: '0x1a，別名 0x1e',
+    camA: 'C1 標準版', camB: 'C1 標準版',
+    pipeA: '—', pipeB: '—', dev: '/dev/video0、/dev/video1', fsync: '—',
+  };
+}
+
+// ---------------- the trace ----------------
+function build(scene) {
+  const steps = [];
+  let st = scene === 'stream' ? afterBoot() : fresh();
+  const absent = { A: scene === 'none', B: scene === 'none' || scene === 'nob' };
+  const touched = {};
+  const at = (rule, cur, bad, tx, say) => {
+    cur.forEach(c => { touched[c] = true; });
+    steps.push({ rule, cur, bad: bad || [], tx, say, st: { ...st }, touched: { ...touched }, absent });
+  };
+
+  if (scene === 'stream') return streaming(at, st, steps);
+
+  // ---- camera on link A ----
+  at(0, ['orin'], [], '（還沒有 I²C 交易）',
+    'kernel 依 device tree 找到 bus 9 上 <code>0x1d</code> 的 ISX021 節點，呼叫 <code>tier4_isx021_probe</code>。節點裡寫著這顆相機的一切：接在 link A、它的解串器是 <code>dser_0</code>、串列器要改成 <code>0x42</code>、sensor 的實體位址是 <code>0x1a</code>。解串器和串列器的 driver 早就 probe 過了，但它們只登記自己，真正碰硬體的是這一個 probe。');
+  st.mux = '通道 0（bus 9）';
+  at(1, ['mux'], [], 'i2c-7：寫 0x70 ← 0x01（打開通道 0）',
+    '對 bus 9 的第一筆交易出發前，Linux 的 i2c-mux driver 先在 i2c-7 上寫 TCA9546 的控制暫存器，把通道 0 接通。四顆解串器都在 <code>0x48</code>，靠的就是 mux 一次只接通一條通道，才不會四顆一起回應。');
+
+  if (absent.A) {
+    st.linkA = '沒有 lock';
+    at(2, ['dser'], ['dser'], 'bus 9：0x48 寫 0x0010 ← 0x01，再寫 0x21\nbus 9：0x48 讀 0x0013，每 5 ms 一次，100 ms 內 bit 3 一直是 0',
+      '解串器在，所以這兩筆寫入成功了；但同軸線另一端沒有相機，link 等不到 lock。driver 印出 <code>GMSL link lock timeout (val=0x..). Proceeding anyway.</code>，<span class="warn">只是警告，不放棄</span>，繼續往下試。');
+    at(3, ['serA'], [], 'bus 9：讀 0x54 → 沒有 ACK',
+      '讀 EEPROM 沒人回應。在這一步還分不出是「相機是標準版、本來就沒有 EEPROM」還是「根本沒有相機」，所以先當標準版 C1 試下去。');
+    st.camA = '沒有回應';
+    at(4, ['serA'], ['serA'], 'bus 9：0x62 寫 0x0000 ← 0x84 → 沒有 ACK\nbus 9：0x42 寫 0x0010 ← 0x21 → 沒有 ACK',
+      '改位址的指令沒人收。log 依序出現 <code>Max9295 I2C write failed Reg at 0x0000:[0x84].</code>、<code>Ser device not found</code>，接著 <code>Setup for GMSL Serializer failed.</code>、<code>Detection for ISX021 sensor failed.</code>。<span class="warn">這顆相機的 probe 失敗，不會有 <code>/dev/video0</code>。</span>');
+  } else {
+    st.linkA = 'lock';
+    at(2, ['dser', 'wireA'], [], 'bus 9：0x48 寫 0x0010 ← 0x01，再寫 0x21\nbus 9：0x48 讀 0x0013，等 bit 3（0x08）變成 1',
+      '解串器只打開 link A，link B 維持關閉。<code>0x21</code> 比 <code>0x01</code> 多的那個 bit，從 driver 的用法看是「重新建立連線」。接著每 5 ms 讀一次狀態，等到 lock：兩端的 SerDes 已經對上時脈，可以傳東西了。<span class="note">為什麼只開 link A：兩顆串列器現在都在 <code>0x62</code>，兩條 link 都開的話，下一步的改位址指令會被兩顆一起收到。</span>');
+    at(3, ['serA'], [], 'bus 9：讀 0x54 → 沒有 ACK',
+      '先試讀 EEPROM 的實體位址 <code>0x54</code>。只有 MP 版的相機有 EEPROM，C1 標準版沒有，所以沒人回應，driver 決定先當標準版試。現在只有 link A 開著，讀到的一定是這顆相機的 EEPROM，不會是別人的。');
+    st.serA = '0x42';
+    at(4, ['serA'], [], 'bus 9：0x62 寫 0x0000 ← 0x84（0x42 &lt;&lt; 1）\nbus 9：0x42 寫 0x0010 ← 0x21',
+      '對出廠位址 <code>0x62</code> 的暫存器 <code>0x0000</code> 寫 <code>0x84</code>，串列器馬上改用 <code>0x42</code>。<code>0x84</code> 是 <code>0x42</code> 左移一位，暫存器裡存的是 8-bit 的寫法。接著用新位址寫一筆，寫得進去就證明改成功了；寫不進去，log 會出現 <code>Ser device not found</code>。');
+    st.senA = '0x1a，別名 0x1d';
+    at(5, ['serA', 'senA'], [], 'bus 9：0x42 寫 0x0044 ← 0x3a（別名 0x1d）\nbus 9：0x42 寫 0x0045 ← 0x34（實體 0x1a）\nbus 9：0x42 寫 0x0042 ← 0xaa（別名 0x55）\nbus 9：0x42 寫 0x0043 ← 0xa8（實體 0x54）',
+      '在串列器裡設兩條位址轉換規則：之後送到 <code>0x1d</code> 的交易，串列器換成 <code>0x1a</code> 交給 sensor；送到 <code>0x55</code> 的換成 <code>0x54</code> 交給 EEPROM。device tree 一律寫了 EEPROM 的規則，標準版相機沒有 EEPROM，這條規則就用不到。');
+    st.camA = 'C1 標準版';
+    at(6, ['senA'], [], 'bus 9：讀 0x1d 的 sensor ID\n　　 串列器 A 把位址換成 0x1a 送給 sensor → 回應',
+      '用別名 <code>0x1d</code> 讀 sensor 的 ID，最多試 10 次、每次隔 50 ms，等 sensor 開機。讀到 ISX021 的 ID，log 印出 <code>Detected TIER IV standard (C1) camera</code>。如果 ID 不對，driver 會把串列器重設回 <code>0x62</code>，改當 MP 版再試一次。');
+  }
+
+  if (!absent.A) {
+    st.split = '開';
+    st.linkB = absent.B ? '沒有 lock' : 'lock';
+    at(7, ['dser', 'wireA', 'wireB'], absent.B ? ['wireB'] : [], 'bus 9：0x48 寫 0x0010 ← 0x03，再寫 0x23\n等 150 ms，讀 0x0013 確認 lock',
+      absent.B
+        ? '解串器打開兩條 link。link B 後面沒有相機，等不到 lock；link A 的相機已經設定好，不受影響。'
+        : '解串器打開兩條 link，這叫 splitter mode。現在 link B 的串列器也聽得到 bus 9 的交易了，但不會撞：它還在 <code>0x62</code>，link A 那一顆已經搬到 <code>0x42</code>。<span class="note">這就是第一顆相機必須在只開 link A 時改位址的原因。</span>');
+  }
+
+  // ---- camera on link B ----
+  if (scene !== 'none') {
+    at(0, ['orin'], [], '（還沒有 I²C 交易）',
+      '下一個 probe：bus 9 上 <code>0x1e</code> 的 ISX021。它接在 link B，串列器要改成 <code>0x60</code>。同一個 driver、同一段程式碼，只是 device tree 給的數字不同。');
+    at(1, ['mux'], [], 'i2c-7：通道 0 已經接通',
+      '同一顆解串器，mux 不用切換。');
+    at(2, ['dser'], [], '（跳過：splitter mode 已經打開）',
+      '解串器已經在 splitter mode，driver 不再切換 link（<code>tier4_max9296_setup_link</code> 看到 <code>splitter_enabled</code> 就跳過），直接往下。');
+    at(3, ['serA', 'serB'], [], 'bus 9：讀 0x54 → 沒有 ACK',
+      '再讀一次 <code>0x54</code>。<span class="warn">現在兩條 link 都開著，這筆讀取會同時送到兩顆相機。</span>如果兩顆都是有 EEPROM 的 MP 版，回應的可能是 link A 那一顆的 EEPROM。driver 會比對讀到的內容是不是第一顆相機的，是的話就忽略。' +
+      (absent.B ? 'link B 後面沒有相機，link A 的 C1 標準版也沒有 EEPROM，沒人回應。' : '兩顆都是 C1 標準版，沒人回應。'));
+    if (absent.B) {
+      st.camB = '沒有回應';
+      at(4, ['serB'], ['serB'], 'bus 9：0x62 寫 0x0000 ← 0xc0 → 沒有 ACK\nbus 9：0x60 寫 0x0010 ← 0x22 → 沒有 ACK',
+        'link B 後面沒有串列器，<code>0x62</code> 沒人回應。log 出現 <code>Max9295 I2C write failed Reg at 0x0000:[0xC0].</code>、<code>Ser device not found</code>，這顆相機的 probe 失敗。<span class="warn">只少了 <code>/dev/video1</code>，<code>/dev/video0</code> 照常可以用。</span>');
+    } else {
+      st.serB = '0x60';
+      at(4, ['serB'], [], 'bus 9：0x62 寫 0x0000 ← 0xc0（0x60 &lt;&lt; 1）\nbus 9：0x60 寫 0x0010 ← 0x22',
+        '這時留在 <code>0x62</code> 的只有 link B 的串列器，改位址的指令只有它收到。改成 <code>0x60</code>，再用新位址確認。');
+      st.senB = '0x1a，別名 0x1e';
+      at(5, ['serB', 'senB'], [], 'bus 9：0x60 寫 0x0044 ← 0x3c（別名 0x1e）\nbus 9：0x60 寫 0x0045 ← 0x34（實體 0x1a）\nbus 9：0x60 寫 0x0042 ← 0xac（別名 0x56）\nbus 9：0x60 寫 0x0043 ← 0xa8（實體 0x54）',
+        '兩顆 sensor 的實體位址都是 <code>0x1a</code>，差別只在別名：link B 的串列器認 <code>0x1e</code>。從 Orin 看，bus 9 上現在有 <code>0x1d</code> 和 <code>0x1e</code> 兩顆 sensor。');
+      st.camB = 'C1 標準版';
+      at(6, ['senB'], [], 'bus 9：讀 0x1e 的 sensor ID\n　　 串列器 B 換成 0x1a 送給 sensor → 回應\n　　 串列器 A 沒有 0x1e 的規則，不理會',
+        '這筆讀取兩條 link 都收得到，但只有 link B 的串列器有 <code>0x1e</code> 的規則。讀到 ID，第二顆相機也設定完成。');
+      at(7, ['dser'], [], 'bus 9：0x48 讀 0x0013 確認 lock',
+        '已經是 splitter mode，只確認 link 還 lock 著。');
+    }
+  }
+  st.dev = scene === 'none' ? '沒有' : (scene === 'nob' ? '/dev/video0' : '/dev/video0、/dev/video1');
+  at(scene === 'none' ? 4 : 7, scene === 'none' ? [] : ['vi'], [], '（probe 結束）',
+    scene === 'none'
+      ? '兩顆相機都沒有回應，這顆解串器後面不會產生任何 video 裝置。另外三個 mux 通道上的相機各自 probe，互不影響。'
+      : (scene === 'nob'
+        ? 'probe 結束，只有 link A 的相機註冊成 V4L2 subdev，VI 產生 <code>/dev/video0</code>。相機沒接時，driver 只在 probe 的那一刻試一次，開機後才補接不會自己出現。'
+        : '兩顆相機都註冊成 V4L2 subdev，VI 為它們產生 <code>/dev/video0</code> 和 <code>/dev/video1</code>。到這裡還沒有任何影像在線上跑，要等程式開始串流。換「開始串流」情境接著看。'));
+  return steps;
+}
+
+function streaming(at, st, steps) {
+  st.pipeA = '串列器 pipe Z，stream ID 2';
+  at(8, ['serA', 'senA'], [], 'bus 9：0x42 寫 0x0318 ← 0x5e（pipe Z 收 Data Type 0x1e）\nbus 9：0x42 寫 0x0308 ← stream ID 和 port B\nbus 9：0x42 寫 0x0002 ← 0xf3（打開 pipe）',
+    '開機時的設定已經做完，兩顆串列器在 <code>0x42</code> 和 <code>0x60</code>。程式對 <code>/dev/video0</code> 呼叫 <code>VIDIOC_STREAMON</code>，driver 進到 <code>tier4_isx021_start_one_streaming</code>。串列器從 sensor 收 CSI-2，依 Data Type 把封包分到不同的 pipe：影像（<code>0x1e</code>，YUV422 8-bit）進 pipe Z，標上 stream ID 2。<code>0x5e</code> 是 <code>0x40 | 0x1e</code>，高位的 <code>0x40</code> 從用法看是「啟用這條對應」。到這裡影像會被打包成 GMSL 封包，但解串器還沒準備好收。');
+  st.pipeA = 'pipe Z（ID 2）→ 解串器 pipe X → VC0';
+  at(9, ['dser'], [], 'bus 9：0x48 寫 0x040b ← 0x07（三組對應）、0x042d ← 0x15（都送 CSI 控制器 1）\nbus 9：0x48 寫 0x040d、0x040e ← 0x1e、0x1e（影像，VC0）\n　　 0x040f、0x0410 ← 0x00、0x00（frame start）\n　　 0x0411、0x0412 ← 0x01、0x01（frame end）',
+    '解串器挑一條空的 pipe（pipe X），寫下三組「來源 Data Identifier → 目的 Data Identifier」的對應：影像、frame start、frame end。link A 的 <code>vc-id</code> 是 0，目的值和來源一樣。log 印出 <code>Configuring for pipe 0 and vc_id=0</code>。');
+  st.fsync = 'MFP0 → ID 6 → MFP3（free-run 模式不用）';
+  at(10, ['dser', 'serA'], [], 'i2c-2：FPGA 0x66 寫 0x04 ← 0xf0（不產生 FSYNC）\nbus 9：0x48 寫 0x02b0 ← 0x03、0x02b1 ← 0x06、0x02b2 ← 0x00\nbus 9：0x42 寫 0x02c7 ← 0x04、0x02c9 ← 0x06',
+    '把 FSYNC 的路接好：解串器的 MFP0 腳位設成「把電位變化以 ID 6 送上反向通道」，串列器的 MFP3 設成「收 ID 6，輸出到腳位上」。預設是 free-run 模式，FPGA 不送脈衝，這條路先接著不用。<span class="note">FSYNC 怎麼用，留到 FSYNC 那一篇。</span>');
+  at(11, ['dser', 'csi', 'vi', 'wireA'], [], 'bus 9：0x48 寫 0x0050 ← 2（pipe X 收 stream ID 2）\n同軸線 A：GMSL 封包，stream ID 2\nCSI port A：Data Identifier 0x1e（VC0）',
+    '最後一步：告訴解串器 pipe X 要收 stream ID 2。影像開始流動：sensor → 串列器 pipe Z（ID 2）→ 同軸線 → 解串器 pipe X → CSI port A，以 VC0 送進 NVCSI 的 port 0 → VI → <code>/dev/video0</code> 的 buffer。');
+
+  st.pipeB = '串列器 pipe U，stream ID 3';
+  at(8, ['serB', 'senB'], [], 'bus 9：0x60 寫 0x031a ← 0x5e（pipe U 收 Data Type 0x1e）\nbus 9：0x60 寫 0x0002 ← 0xf3',
+    '接著對 <code>/dev/video1</code> 開始串流，link B 的相機走一樣的流程。link B 的串列器用 pipe U、stream ID 3。driver 的規則是 link B 的暫存器位址加 2、stream ID 加 1，讓兩顆相機的 stream ID 不同。');
+  st.pipeB = 'pipe U（ID 3）→ 解串器 pipe Y → VC1';
+  at(9, ['dser'], [], 'bus 9：0x48 寫 0x044b ← 0x07、0x046d ← 0x15\nbus 9：0x48 寫 0x044d、0x044e ← 0x1e、0x5e（影像，VC1）\n　　 0x044f、0x0450 ← 0x00、0x40（frame start，VC1）\n　　 0x0451、0x0452 ← 0x01、0x41（frame end，VC1）',
+    '解串器的下一條空 pipe 是 pipe Y，暫存器位址比 pipe X 多 <code>0x40</code>。這次 <code>vc-id</code> 是 1，每個目的值都 OR 上 <code>1 &lt;&lt; 6 = 0x40</code>：影像 <code>0x1e</code> 變 <code>0x5e</code>，frame start <code>0x00</code> 變 <code>0x40</code>。<span class="note">這就是改寫 virtual channel：sensor 送出來的是 VC0，出了解串器變成 VC1。</span>');
+  at(10, ['dser', 'serB'], [], 'bus 9：0x48 寫 0x02b0 ← 0x03、0x02b1 ← 0x06、0x02b2 ← 0x00\nbus 9：0x60 寫 0x02c7 ← 0x04、0x02c9 ← 0x06',
+    '同一根 MFP0 也接到 link B 的串列器。兩顆相機的 MFP3 都收 ID 6，所以將來一個 FSYNC 脈衝會同時送到兩顆 sensor。');
+  at(11, ['dser', 'csi', 'vi', 'wireA', 'wireB'], [], 'bus 9：0x48 寫 0x0051 ← 3（pipe Y 收 stream ID 3）\nCSI port A：0x1e（VC0）和 0x5e（VC1）的封包交錯送出',
+    '兩路影像現在在同一個 CSI port 上交錯：Data Identifier <code>0x1e</code> 的封包屬於 VC0，<code>0x5e</code> 的屬於 VC1。NVCSI 看 virtual channel 把封包分給兩個 VI channel，各寫進 <code>/dev/video0</code> 和 <code>/dev/video1</code> 的 buffer。停止串流時，driver 把 <code>0x0050</code>、<code>0x0051</code> 寫回 0，影像就斷了。');
+  return steps;
+}
+
+// ---------------- rendering ----------------
+function chip(id, nm, sub, s) {
+  const cls = [];
+  if (s.bad.includes(id)) cls.push('bad');
+  else if (s.cur.includes(id)) cls.push('cur');
+  else if (s.touched[id]) cls.push('seen');
+  if ((id === 'serA' || id === 'senA') && s.absent.A) cls.push('off');
+  if ((id === 'serB' || id === 'senB') && s.absent.B) cls.push('off');
+  return `<div class="chip ${cls.join(' ')}"><span class="nm">${nm}</span><span class="sub">${esc(sub)}</span></div>`;
+}
+
+function wire(id, label, s) {
+  const off = (id === 'wireA' && s.absent.A) || (id === 'wireB' && s.absent.B);
+  const on = s.cur.includes(id);
+  return `<div class="wire${off ? ' off' : ''}">${on ? '<b>' : ''}${label}${on ? '</b>' : ''}</div>`;
+}
+
+function renderStep() {
+  const s = state.trace[state.k];
+  if (!s) return;
+  const st = s.st;
+  const used = new Set(state.trace.map(t => t.rule));
+  $('pseudo').innerHTML = RULES.map((r, i) =>
+    `<span class="pl${i === s.rule ? ' on' : ''}${used.has(i) ? '' : ' cm'}">${String(i + 1).padEnd(3)} ${esc(r)}</span>`).join('');
+
+  const vcA = st.pipeA.includes('VC0') ? 'VC0' : '—';
+  const vcB = st.pipeB.includes('VC1') ? 'VC1' : '—';
+  $('wiring').innerHTML = [
+    `<div class="full">${chip('orin', 'Orin I²C 控制器', 'c250000（i2c-7）', s)}</div>`,
+    `<div class="full">${chip('mux', 'TCA9546 mux @0x70', st.mux === '—' ? '通道還沒接通' : st.mux, s)}</div>`,
+    `<div class="full">${chip('dser', 'MAX9296 解串器 @0x48', `link A：${st.linkA}　link B：${st.linkB}`, s)}</div>`,
+    wire('wireA', '│ 同軸線 A', s), wire('wireB', '│ 同軸線 B', s),
+    chip('serA', 'MAX9295 串列器', st.serA, s), chip('serB', 'MAX9295 串列器', st.serB, s),
+    chip('senA', 'ISX021 sensor', st.senA, s), chip('senB', 'ISX021 sensor', st.senB, s),
+    `<div class="full">${chip('csi', 'MAX9296 CSI port A，4 lanes', `${vcA}、${vcB}`, s)}</div>`,
+    `<div class="full">${chip('vi', 'NVCSI port 0 → VI', st.dev, s)}</div>`,
+  ].join('');
+  $('tx').innerHTML = s.tx;
+
+  const prev = state.trace[state.k - 1];
+  const row = (k, key) => {
+    const v = st[key], pv = prev && prev.st[key];
+    const bad = v === '沒有 lock' || v === '沒有回應' || v === '沒有';
+    return `<dt>${k}</dt><dd class="${bad ? 'bad' : (prev && v !== pv ? 'chg' : '')}">${esc(v)}</dd>`;
+  };
+  $('regs').innerHTML = [
+    '<span class="grp">解串器</span>',
+    row('mux', 'mux'), row('link A', 'linkA'), row('link B', 'linkB'), row('splitter', 'split'),
+    '<span class="grp">link A 的相機</span>',
+    row('串列器', 'serA'), row('sensor', 'senA'), row('種類', 'camA'), row('影像', 'pipeA'),
+    '<span class="grp">link B 的相機</span>',
+    row('串列器', 'serB'), row('sensor', 'senB'), row('種類', 'camB'), row('影像', 'pipeB'),
+    '<span class="grp">結果</span>',
+    row('video 裝置', 'dev'), row('FSYNC 的路', 'fsync'),
+  ].join('');
+
+  $('say').innerHTML = s.say;
+  site.terms($('say'));
+}
+
+const stepper = site.stepper(document.querySelector('[data-stepper]'), { onChange: k => { state.k = k; renderStep(); } });
+
+function rebuild() {
+  document.querySelectorAll('#presets button').forEach(b => b.classList.toggle('chosen', b.dataset.k === state.scene));
+  state.trace = build(state.scene);
+  stepper.setTotal(state.trace.length - 1);
+  stepper.set(0);
+}
+
+SCENES.forEach(it => {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = it.label; b.dataset.k = it.key;
+  b.addEventListener('click', () => { state.scene = it.key; rebuild(); });
+  $('presets').appendChild(b);
+});
+rebuild();
+</script>
+</body>
+</html>
