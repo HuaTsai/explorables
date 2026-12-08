@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>編譯器職缺學習大綱</title>
+<meta name="description" content="對照新竹兩份編譯器職缺（晶心 RISC-V Compiler、聯發科 GPU 編譯器）和目前的讀書進度，列出缺什麼、先補什麼。草稿，不在公開網站上。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css">
+<script src="../../assets/site.js"></script>
+<style>
+/* 這一頁特有的：表格最小寬度、狀態符號、各條線的步驟清單。 */
+table.cmp { min-width: 34rem; }
+.st { font-family: var(--font-mono); font-weight: 700; white-space: nowrap; }
+.st.ok { color: var(--hit); }
+.st.part { color: var(--mark); }
+.st.no { color: var(--miss); }
+.steps { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); counter-reset: n; }
+.steps > li { border-bottom: 1px solid var(--line); counter-increment: n; padding: 0.9rem 0 0.9rem 2.6rem; position: relative; }
+.steps > li::before { content: counter(n, decimal-leading-zero); position: absolute; left: 0; top: 0.95rem; font-family: var(--font-mono); font-size: 0.85rem; color: var(--muted); }
+.steps h3 { margin: 0 0 0.3rem; font-size: 1.05rem; }
+.steps p { margin: 0.3rem 0 0; }
+.steps .done { color: var(--muted); font-size: 0.92rem; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../../">← Explorables</a>
+    <h1>編譯器職缺學習大綱</h1>
+    <p class="lead">目標是新竹的兩份入門編譯器職缺：晶心的 RISC-V Compiler Engineer 和聯發科的 GPU 編譯器開發工程師。這一頁把兩份職缺的要求攤開，對照目前讀到哪裡、站上已經寫過哪些主題，排出接下來要學什麼、照什麼順序學。</p>
+    <aside class="survey" aria-label="調研說明">
+      <p><span class="badge outline">調研</span>資料截至 <strong>2026 年 12 月 8 日</strong>。由 Claude 讀兩份職缺原文和站上現有頁面後撰寫。</p>
+      <p>職缺的條件和是否還開著會變，引用前請回原始頁面確認；編譯器各章的內容和 LLVM 裡對應的元件不會很快過期。這一頁放在 <code>_draft/</code>，GitHub Pages 不會發布，只有 repo 和本機 dev-server 看得到。</p>
+    </aside>
+  </header>
+
+  <section class="prose">
+    <h2>結論先說</h2>
+    <p>現在讀的 Engineering a Compiler 第 9 到 13 章，正好是兩份職缺共同的核心：兩份都是寫編譯器本身的工作，資料流分析、暫存器配置、指令選擇和排程都會天天碰到。讀書的方向不用改。</p>
+    <p>真正的缺口在書外：<strong>LLVM 的實作經驗</strong>。聯發科把它列為必備，晶心列為加分，而書上完全不教。第二個缺口是晶心明寫在工作內容裡的 <strong>code size 分析</strong>，書上也幾乎不談。</p>
+    <p>所以大綱是一條主線加三條支線：主線照原本的順序讀書；LLVM 實作線和主線並行，每讀完一章就去讀 LLVM 對應的實作；晶心支線和聯發科支線各補一塊書上沒有的東西。兩份只能先準備一份的話，<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>先走晶心：它的要求和目前的進度最接近，而 LLVM 經驗之後可以直接帶到聯發科。</p>
+  </section>
+
+  <section class="prose">
+    <h2>兩份職缺</h2>
+    <p>兩份都歡迎資淺的人（晶心經歷不拘、聯發科小於兩年），也都要求<strong>碩士以上</strong>。</p>
+  </section>
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th>晶心：Compiler Engineer</th><th>聯發科：GPU 編譯器開發工程師</th></tr></thead>
+      <tbody>
+        <tr><td class="name">在做什麼</td><td>開發與維護 RISC-V 的 LLVM 和 GCC；code size 與效能分析；開發最佳化演算法</td><td>定義 GPU 編譯器架構；實作流水線、連結和各種最佳化；和 driver、硬體團隊一起實作新 API 和硬體功能；除錯 codegen 問題</td></tr>
+        <tr><td class="name">必備</td><td>碩士、資工相關；C、C++、Python、Linux、Git</td><td>碩士；產品編譯器或組譯器、連結器的開發經驗；C/C++；編譯器最佳化和轉換技術；<strong>LLVM 實作經驗</strong></td></tr>
+        <tr><td class="name">加分</td><td>編譯技術知識；GCC 或 LLVM 經驗，或對編譯器有熱情</td><td>GPU 架構和流水線；SIMD；D3D、Vulkan、OpenGL、OpenCL；在編譯器開發中導入 AI</td></tr>
+        <tr><td class="name">來源</td><td><a href="https://www.104.com.tw/job/5hrwe">104，11 月 17 日更新</a></td><td><a href="https://careers.mediatek.com/zh-tw/jobs/MTK120260508010">聯發科官網 MTK120260508010</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <section class="prose">
+    <p>聯發科這份的職責和必備條件，和同公司在聖地牙哥要求十年以上經驗的 Sr. GPU Compiler Developer 幾乎一字不差，新竹這份是資淺版本。新竹同時還開了 GPU 軟體架構、GPU driver、GPU 硬體設計等一整排職缺，<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>看起來是在建自家的 GPU，編譯器團隊會從架構定義做起，而不是只維護別人的編譯器。</p>
+  </section>
+
+  <section class="prose">
+    <h2>缺口對照</h2>
+    <p>把職缺上的每一項要求，對到目前讀過的章節和站上寫過的頁。<span class="st ok">有</span>表示已經有，<span class="st part">部分</span>表示碰過一部分，<span class="st no">缺</span>表示還沒開始。</p>
+  </section>
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>要求</th><th>晶心</th><th>聯發科</th><th>現況</th></tr></thead>
+      <tbody>
+        <tr><td class="name">最佳化和轉換演算法</td><td>核心</td><td>必備</td><td><span class="st part">部分</span> 第 8 章讀完並寫成 <a href="../../eac/">EaC 系列</a>，第 9 章進行中</td></tr>
+        <tr><td class="name">暫存器配置、選指令、排程</td><td>核心</td><td>核心</td><td><span class="st no">缺</span> 第 13、11、12 章已排進主線</td></tr>
+        <tr><td class="name">ISA、calling convention、指令編碼</td><td>核心</td><td>有用</td><td><span class="st ok">有</span> <a href="../../isa/">ISA 比較系列</a>，含 RISC-V</td></tr>
+        <tr><td class="name">LLVM 實作經驗</td><td>加分</td><td><strong>必備</strong></td><td><span class="st no">缺</span> 最大的缺口</td></tr>
+        <tr><td class="name">GCC</td><td>加分</td><td>—</td><td><span class="st no">缺</span></td></tr>
+        <tr><td class="name">code size 分析</td><td><strong>工作內容</strong></td><td>—</td><td><span class="st no">缺</span> 書上幾乎不談</td></tr>
+        <tr><td class="name">效能分析、benchmark</td><td>工作內容</td><td>有用</td><td><span class="st no">缺</span></td></tr>
+        <tr><td class="name">組譯器、連結器</td><td>有用</td><td>必備</td><td><span class="st no">缺</span></td></tr>
+        <tr><td class="name">GPU 架構、SIMT、SIMD</td><td>—</td><td>加分</td><td><span class="st part">部分</span> 只有 <a href="../../gpu-memory/">GPU 記憶體階層</a>一篇</td></tr>
+        <tr><td class="name">圖形和運算 API</td><td>—</td><td>加分</td><td><span class="st no">缺</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h2>主線：照原本的順序讀書</h2>
+    <p>順序維持 9 → 13 → 10 → 11 → 12。第 13 章排在第二很合適：兩份職缺都用得到，而且 GPU 上暫存器用得多寡直接決定一次能跑幾個 warp，是 GPU 編譯器最在意的取捨之一。第 7 章改成選讀。每章旁邊列的是 LLVM 裡對應的元件，給 LLVM 實作線用。</p>
+  </section>
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>章</th><th>重點</th><th>LLVM 裡對應的地方</th></tr></thead>
+      <tbody>
+        <tr><td class="name">9 資料流分析</td><td>迭代框架和格、dominator、dominance frontier、SSA 的建構（插 φ、重新命名）和拆除</td><td><code>DominatorTree</code>、<code>IDFCalculator</code>、<code>mem2reg</code>（<code>PromoteMemoryToRegister.cpp</code>）</td></tr>
+        <tr><td class="name">13 暫存器配置</td><td>live range、干涉圖、圖著色（Chaitin-Briggs）、spill、coalescing、區域配置</td><td><code>LiveIntervals</code>、<code>RegAllocGreedy.cpp</code>、<code>RegAllocFast.cpp</code></td></tr>
+        <tr><td class="name">10 純量最佳化</td><td>死碼刪除、常數傳播（SCCP）、值編號和 PRE、迴圈不變量外提、strength reduction</td><td><code>ADCE</code>、<code>SCCP</code>、<code>GVN</code>、<code>LICM</code>、<code>InstCombine</code></td></tr>
+        <tr><td class="name">11 指令選擇</td><td>樹狀樣式比對、peephole</td><td>SelectionDAG、GlobalISel、<code>RISCVInstrInfo.td</code> 裡的樣式</td></tr>
+        <tr><td class="name">12 指令排程</td><td>相依圖、list scheduling、關鍵路徑</td><td><code>MachineScheduler</code>、RISC-V 的排程模型（<code>RISCVSched*.td</code>）</td></tr>
+        <tr><td class="name">7 Code shape</td><td>選讀</td><td>—</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <h2>LLVM 實作線：和主線並行</h2>
+    <p>這條線補的是兩份職缺共同的最大缺口。每一步都附完成標準，做到了才算數。</p>
+  </section>
+  <ol class="steps">
+    <li><h3>從原始碼建 LLVM</h3><p>Release 加 assertions，target 至少開 RISC-V。</p><p class="done">完成：<code>clang --target=riscv64 -O2 -S</code> 能把一個 C 檔編成組語，<code>llc -debug-only=isel</code> 能印出東西。</p></li>
+    <li><h3>追一個函式從 IR 走到組語</h3><p>用 <code>-print-after-all</code> 看一個小函式經過哪些 pass、每一步改了什麼，對照主線讀到的章節。</p><p class="done">完成：能說出 <code>mem2reg</code> 前後 IR 的差別，以及暫存器配置發生在哪一步。</p></li>
+    <li><h3>寫一個 out-of-tree pass</h3><p>用 new pass manager 寫一個分析或轉換，例如數每個函式的 φ 數量，或做一次簡化版的死碼刪除，用 <code>opt -passes=</code> 掛上去跑。</p><p class="done">完成：pass 在自己寫的幾個測試檔上輸出正確，附 <code>lit</code> 測試。</p></li>
+    <li><h3>讀當章對應的 LLVM 實作</h3><p>每讀完主線的一章，就讀上表對應的元件，寫下它和書上演算法的差別。這些筆記之後可以變成站上的新頁。</p><p class="done">完成：每章一份「書上怎麼寫、LLVM 怎麼做、為什麼不一樣」的筆記。</p></li>
+    <li><h3>送出第一個 upstream patch</h3><p>從 llvm-project 標了 good first issue 的 issue 開始，優先挑 RISC-V backend 或 InstCombine 的。這對晶心是直接相關的經驗，也是對聯發科證明「LLVM 實作經驗」最硬的證據。</p><p class="done">完成：PR 被 merge。</p></li>
+  </ol>
+
+  <section class="prose">
+    <h2>晶心支線：RISC-V 和 code size</h2>
+  </section>
+  <ol class="steps">
+    <li><h3>RISC-V 的壓縮指令和 linker relaxation</h3><p>RVC 怎麼把常用指令壓成 16 位元、編譯器什麼時候選得到它；linker relaxation 怎麼在連結時把 <code>auipc</code> 加 <code>jalr</code> 縮成一條。這兩件事是 RISC-V 的 code size 和其他 ISA 最不一樣的地方，也順便碰到連結器。</p><p class="done">完成：同一段程式開關 <code>-mno-relax</code> 和 C 擴充，能解釋 <code>size</code> 的差異從哪裡來。</p></li>
+    <li><h3>編譯器的 code size 手段</h3><p><code>-Os</code> 和 <code>-Oz</code> 關掉了哪些最佳化、machine outliner 怎麼把重複的指令序列抽成函式、LTO 能再省多少。</p><p class="done">完成：用 Embench-IoT 量一組 code size，能說出每個選項省下的部分來自哪裡。</p></li>
+    <li><h3>效能量測</h3><p>用 CoreMark 一類的 benchmark 量效能，學會看 perf 或模擬器的輸出，把一個退步定位到某個 pass。</p><p class="done">完成：能對一個最佳化選項寫出「快了多少、為什麼、代價是什麼」。</p></li>
+    <li><h3>GCC 的架構</h3><p>讀得懂 GCC 的 pass 結構（GIMPLE 和 RTL 兩層），能用 <code>-fdump-tree-all</code> 追一個函式。不必像 LLVM 那樣深入。</p><p class="done">完成：能說出 GCC 和 LLVM 在同一個最佳化上各自在哪一層做。</p></li>
+    <li><h3>加分：RVV 自動向量化</h3><p>晶心有 vector 系列的核心。看 LLVM 怎麼把迴圈向量化成 RVV 指令，vector length 不固定時迴圈長什麼樣子。</p><p class="done">完成：能讀懂一個被向量化的迴圈的組語。</p></li>
+  </ol>
+
+  <section class="prose">
+    <h2>聯發科支線：GPU 執行模型</h2>
+  </section>
+  <ol class="steps">
+    <li><h3>SIMT 和 divergence</h3><p>一個 warp 裡的執行緒怎麼一起執行、分支分歧時怎麼遮罩、在哪裡重新匯合。這是 GPU 編譯器和 CPU 編譯器最不一樣的地方，控制流程圖的分析都要多考慮這一層。</p><p class="done">完成：能畫出一段有 if-else 的 kernel 在一個 warp 裡怎麼執行。</p></li>
+    <li><h3>暫存器壓力和 occupancy</h3><p>每個執行緒用的暫存器越多，一個 SM 上能同時跑的 warp 越少。接著主線第 13 章讀，看 GPU 編譯器為什麼寧可多算幾次也要少用暫存器。</p><p class="done">完成：給一個 kernel 的暫存器數，能算出 occupancy 的上限。</p></li>
+    <li><h3>讀一個開源的 GPU 編譯器</h3><p>Mesa 的 NIR 是 SSA 形式的 shader IR，和主線第 9 章接得最順；Vulkan 的 shader 以 SPIR-V 進來，再經 NIR 往下交給各家硬體的 backend。</p><p class="done">完成：追一個簡單的 shader 從 SPIR-V 走到某個 backend 的輸出。</p></li>
+    <li><h3>組譯器和連結器</h3><p>聯發科把它列為必備。ELF 的 section 和 symbol、relocation 怎麼在連結時被補上。和晶心支線的 linker relaxation 可以一起讀。</p><p class="done">完成：能用 <code>readelf</code> 和 <code>objdump -r</code> 解釋一個 relocation 從組譯到連結的過程。</p></li>
+    <li><h3>加分：圖形和運算 API</h3><p>知道 Vulkan 和 OpenCL 怎麼把 shader 或 kernel 交給 driver、driver 在哪裡呼叫編譯器就夠了，不需要寫 driver。</p><p class="done">完成：能說出從應用程式呼叫到編譯器被叫起來的路徑。</p></li>
+  </ol>
+
+  <section class="prose">
+    <h2>刻意不放進來的</h2>
+    <p>MLIR、TVM 和 graph 層級的 AI 編譯器（operator fusion、layout 轉換）這次不排。兩份目標職缺都沒有要求，它們對應的是聯發科 AI compiler 或 NVIDIA TensorRT 那一類職缺，換目標時再回來補。第 7 章也從主線拿掉，改成選讀。</p>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>讀書的方向是對的，要補的是書外的動手經驗。LLVM 實作線和主線並行，讓每一章讀完都有一段對應的程式碼可以看、可以改；第一個被 merge 的 upstream patch，是這份大綱裡對兩份職缺都最有份量的一項成果。</p>
+    <p>下一步是先確認學歷條件，兩份都要求碩士；接著從 LLVM 實作線的第一步開始，和第 9 章一起進行。</p>
+  </section>
+</main>
+</body>
+</html>
