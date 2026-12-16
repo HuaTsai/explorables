@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>落地架構：建圖、里程計、定位三個程式</title>
+<meta name="description" content="把系列的證據收成一套架構：離線建圖、車上里程計、車上定位三個程式各做什麼，有圖和沒圖時跑哪幾個，感測器怎麼分配。前向 FMCW 光達的單幀畸變怎麼修、Doppler 速度和車輛運動學模型怎麼用，以及純 FMCW、沒有 IMU 的配置現在該先做什麼。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css?v=60b5c58b">
+<script src="../../assets/site.js?v=a9661b66"></script>
+<style>
+/* Layout: one reading column. Exploratory workbench: operating-mode presets and a sensor switch, then a
+   full-width block diagram of the three programs (blocks on, off, standby or failed for the current choice;
+   click a block for its role) above the seven decision questions answered for the current choice. */
+.work.arch { grid-template-columns: minmax(0, 1fr); }
+.diag { overflow-x: auto; }
+.diag svg { width: 100%; min-width: 760px; height: auto; display: block; }
+.diag text { font-family: var(--font-body); }
+.diag .region rect { fill: none; stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 5 4; }
+.diag .region text { font-size: 12px; font-weight: 700; fill: var(--muted); }
+.diag .glab { font-size: 12px; font-weight: 700; fill: var(--muted); }
+.diag .blk { cursor: pointer; }
+.diag .blk rect { fill: var(--surface); stroke: var(--line); stroke-width: 1.3; }
+.diag .blk .t { font-size: 13px; font-weight: 700; fill: var(--ink); }
+.diag .blk .t.mono { font-family: var(--font-mono); font-size: 12px; font-weight: 600; }
+.diag .blk .s { font-size: 10.5px; fill: var(--muted); }
+.diag .blk.on rect { stroke: var(--hit); fill: var(--hit-soft); }
+.diag .blk.off { opacity: 0.32; }
+.diag .blk.standby rect { stroke: var(--muted); stroke-dasharray: 5 3; }
+.diag .blk.fail rect { stroke: var(--miss); fill: var(--miss-soft); }
+.diag .blk.sel rect { fill: var(--mark); stroke-width: 2.4; }
+.diag .blk:focus-visible { outline: none; }
+.diag .blk:focus-visible rect { stroke: var(--ink); stroke-width: 2.4; }
+.diag .edge { fill: none; stroke-width: 1.5; }
+.diag .edge.off { stroke: var(--muted); opacity: 0.22; }
+.diag .edge.on { stroke: var(--hit); stroke-width: 1.8; }
+.diag .edge.standby { stroke: var(--muted); stroke-dasharray: 6 4; }
+.diag .edge.fail { stroke: var(--miss); }
+.diag .edge.fb { stroke-dasharray: 2 3; }
+.diag .elab { font-size: 11px; fill: var(--muted); }
+.diag .elab.on { fill: var(--hit); font-weight: 700; }
+.diag .elab.off { opacity: 0.3; }
+.diag .elab.fail { fill: var(--miss); }
+.diag .ah.on { fill: var(--hit); }
+.diag .ah.off { fill: var(--muted); opacity: 0.3; }
+.diag .ah.standby { fill: var(--muted); }
+.diag .ah.fail { fill: var(--miss); }
+.steps { list-style: none; margin: 0; padding: 0.6rem 0.75rem; counter-reset: s; column-count: 2; column-gap: 1.5rem; }
+@media (max-width: 760px) { .steps { column-count: 1; } }
+.steps li { counter-increment: s; font-size: 0.84rem; break-inside: avoid; padding-bottom: 0.55rem; }
+.steps .q { display: block; font-size: 0.76rem; color: var(--muted); font-weight: 700; }
+.steps .q::before { content: counter(s) ". "; font-family: var(--font-mono); }
+.steps .a.off { color: var(--muted); }
+.steps .a.hit { color: var(--hit); font-weight: 700; }
+.steps .a.bad { color: var(--miss); font-weight: 700; }
+table.cmp { min-width: 34rem; }
+#sens { margin: 0.6rem 0 0; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← 車輛定位與 SLAM</a>
+    <h1>落地架構：建圖、里程計、定位三個程式</h1>
+    <p class="lead">前三頁整理的是證據：方法怎麼比、Doppler 量得到什麼、量產堆疊長什麼樣。這一頁把它們收成一套可以照著做的架構：三個程式各做什麼、車上有圖和沒圖時跑哪幾個、感測器怎麼分配、前向 FMCW 光達的單幀畸變怎麼修，以及「純 FMCW 光達、沒有 IMU」這個配置現在該先做什麼。</p>
+    <aside class="survey" aria-label="調研說明">
+      <p><span class="badge outline">調研</span>資料截至 <strong>2026 年 12 月 16 日</strong>。由 Claude 整理公開論文、官方文件和程式庫後撰寫。</p>
+      <p>三個程式的分工、座標系慣例、<span class="term" data-def="Motion compensation 或 de-skew。依每個點的時間戳和估計的運動，把一幀裡所有點換到同一個時刻的感測器座標系。">去畸變</span>和運動學模型的幾何不會過期；repo 的分支和維護狀態、Autoware 套件的行為和參數、感測器的規格會改變。標成<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>的是撰寫者的推論。</p>
+    </aside>
+  </header>
+
+  <section class="prose">
+    <h2>三個程式</h2>
+    <p>定位系統拆成三個程式，依賴關係是單向的：</p>
+    <ul>
+      <li><strong>程式 1：建圖。</strong>離線執行，輸入是建圖車錄下的資料，輸出是重力對齊的 3D 點雲地圖。感測器只裝在建圖車上，能用的都用上。</li>
+      <li><strong>程式 2：里程計前端。</strong>車上執行，只靠車上的感測器估計自車運動：高頻、連續、平滑，誤差隨距離累積。</li>
+      <li><strong>程式 3：定位。</strong>車上執行，把點雲對到程式 1 的地圖，再和程式 2 的輸出融合，給出誤差不累積的全域位置。</li>
+    </ul>
+    <p>常被畫成獨立方塊的另外兩樣東西屬於程式內部：融合濾波器（<span class="term" data-def="Extended Kalman filter。用運動模型預測狀態，再用量測修正；非線性的模型在目前估計值附近線性化。">EKF</span>）是程式 3 的一部分；車輛運動學模型是一個函式庫，程式 3 的 EKF 用它做預測，程式 2 用它當軟約束和一致性檢查。</p>
+    <p>三個程式的演算法不綁定感測器，同一個程式可以搭不同的組合：</p>
+  </section>
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>程式</th><th>最好</th><th>也可以</th><th>不建議</th></tr></thead>
+      <tbody>
+        <tr><td class="name">1 建圖</td><td>GNSS/INS 一體機（<span class="term" data-def="Real-time kinematic。基地站即時把修正量傳給移動站，用載波相位做到公分級。">RTK</span> 或 <span class="term" data-def="Post-processed kinematic。和 RTK 一樣用基地站修正載波相位做到公分級，差別是收完資料才一起解算。">PPK</span>）加光達</td><td>IMU 加光達加 GNSS；純光達加 GNSS 當位置約束</td><td>純光達、沒有 GNSS</td></tr>
+        <tr><td class="name">2 里程計</td><td>FMCW 光達加 IMU</td><td>純 FMCW 光達（Doppler 補平移）</td><td>兩兩匹配、沒有局部地圖</td></tr>
+        <tr><td class="name">3 定位</td><td>光達加 IMU，GNSS 給初值</td><td>純光達，GNSS 給初值</td><td>感測器看不到地圖裡記的幾何</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <section class="prose">
+    <ul>
+      <li><strong>GNSS/INS 一體機</strong>：一個盒子裡同時有 IMU 和支援 RTK 的 GNSS 接收機，例如 NovAtel SPAN、Applanix POS LV、OxTS。IMU 本身不帶 RTK。</li>
+      <li><strong>一般 GNSS</strong>：公尺級，不能當建圖骨幹，但足夠在程式 3 給地圖匹配一個開機初值。</li>
+      <li><strong>RTK GNSS</strong>：fixed 時沒有 IMU 也有公分級，在隧道和高樓之間會掉，頻率也低。在建圖的位姿圖裡可以當位置約束。</li>
+      <li><strong>純光達、沒有 GNSS 的建圖</strong>：<a href="https://github.com/autowarefoundation/autoware-documentation/tree/main/docs/tutorials/integrating-autoware/creating-maps">Autoware 的 SLAM 比較</a>（VLP-16、不用 IMU）裡，平均位置誤差 x 方向 8.9–11.9 m、z 方向 13.9–16.5 m<span class="term" data-def="其他團隊拿公開的 checkpoint 或程式重新跑的評測。">【第三方評測】</span>，單一資料集。z 比水平還差。</li>
+      <li><strong>建圖車和量產車的光達可以不同</strong>：例如用 360° 機械式建圖、車上用前向 FMCW 定位。<span class="term" data-def="Normal distributions transform。把地圖切成格子，每格用一個常態分佈描述點的分佈，再找讓這一幀的點在這些分佈下機率最大的 pose。">NDT</span> 原理上做得到，但視野、點密度、安裝高度都不同，要實測。</li>
+    </ul>
+
+    <h2>三種運行方式</h2>
+    <ul>
+      <li><strong>建圖</strong>：只跑程式 1，離線。</li>
+      <li><strong>無圖</strong>：只跑程式 2。輸出是相對於起點的運動，不叫定位。</li>
+      <li><strong>有圖</strong>：程式 2 和程式 3 一起跑。程式 2 提供地圖匹配的初始猜測、兩次地圖修正之間的運動，以及地圖失效時的退路。</li>
+    </ul>
+    <p>ROS 的座標系慣例 <span class="term" data-def="ROS 的 REP-105，規定行動機器人的座標系：map、odom、base_link 三層，以及誰負責發布哪一段轉換。">REP-105</span> 把車上兩種情況的差別寫成兩段轉換：</p>
+  </section>
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>轉換</th><th>誰發布</th><th>性質</th><th>誰在用</th></tr></thead>
+      <tbody>
+        <tr><td class="name"><code>odom → base_link</code></td><td>程式 2</td><td>連續、平滑、不跳，但會漂</td><td>控制這類短期的事</td></tr>
+        <tr><td class="name"><code>map → odom</code></td><td>程式 3</td><td>把漂掉的部分拉回地圖的修正量，可能跳</td><td>規劃這類要知道在哪條車道的事</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <section class="prose">
+    <p>無圖時只有 <code>odom → base_link</code>；有圖時多一段 <code>map → odom</code>。開出地圖範圍、地圖過時（施工、積雪）或地圖匹配退化時，程式 3 停止更新 <code>map → odom</code>，車子靠程式 2 繼續走，等匹配恢復再拉回來。所以無圖也是有圖的降級模式。</p>
+
+    <h2>決定一個配置跑哪些方塊</h2>
+    <p>下面的方塊圖照這七個問題決定每個方塊開不開、資料從哪裡來：</p>
+    <ol>
+      <li>今天有沒有可用的地圖？</li>
+      <li>線速度 v 從哪裡來？</li>
+      <li>角速度 ω 從哪裡來？</li>
+      <li>去畸變用哪一組 v、ω？</li>
+      <li>誰提供連續的 <code>odom → base_link</code>？</li>
+      <li>誰把位置拉回地圖？初值從哪裡來？</li>
+      <li>失效時退到哪裡？</li>
+    </ol>
+    <p>第 2 和第 3 題分開問，是因為 FMCW 光達的 Doppler 只量得到線速度：單顆感測器的角速度不可觀（見 <a href="../doppler/">FMCW Doppler</a>）。沒有 IMU 時，ω 只能從掃描匹配來，這一點會一路影響到去畸變和定位的運算量。</p>
+  </section>
+
+  <section class="bench" aria-label="三個程式的方塊圖">
+    <div class="row">
+      <div class="presets" id="modes"><span class="lbl">運行方式</span></div>
+      <div class="modes" id="sens"><span class="lbl">感測器</span></div>
+      <p class="hint">實線框是這個情況會跑的方塊，淡色是不跑的，虛線框是待命（平常不跑，退回無圖時才接手），紫色是失效。點狀箭頭是上一幀的回饋。點方塊看它做什麼。</p>
+    </div>
+    <div class="row work arch">
+      <div class="panel">
+        <div class="panel-head"><span>方塊圖</span><span class="sub" id="diag-sub"></span></div>
+        <div class="panel-body diag"><svg id="diag" viewBox="0 0 1000 552" role="img" aria-label="建圖、里程計、定位三個程式的方塊圖"></svg></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>七個問題</span><span class="sub" id="steps-sub"></span></div>
+        <ol class="steps" id="steps"></ol>
+      </div>
+    </div>
+    <div class="row"><p class="say" id="say" aria-live="polite"></p></div>
+  </section>
+
+  <section class="prose">
+    <p>切換「純 FMCW 光達」和「FMCW 光達加 IMU」時，差別集中在兩個地方：無圖時，有陀螺儀的配置不需要那條點狀回饋，去畸變的 v 和 ω 都是這一幀量到的；有圖時，有陀螺儀的配置可以讓局部地圖匹配待命，每一幀只對預建地圖做一次匹配。Autoware 的標準定位管線就是後者：pose 來自 NDT，<span class="term" data-def="ROS 的 Twist 訊息：線速度和角速度各三軸。Autoware 的 twist estimator 輸出的就是它。">twist</span> 來自輪速加陀螺儀，不跑 LiDAR 里程計。純 FMCW 時 EKF 要的 ω 只能來自程式 2，所以每一幀要做兩次掃描匹配<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>。</p>
+
+    <h2>線速度：用這一幀的 Doppler 解</h2>
+    <p>每個靜止點 i 給一條方程式 v<sub>r,i</sub> = −d<sub>i</sub>ᵀ·v，d<sub>i</sub> 是射線方向。單一個點只給速度在射線上的投影；一幀上千個點朝不同方向，用 <span class="term" data-def="Random sample consensus。反覆隨機抽最少量的點解出模型，數有多少點符合，留下符合最多的那組。這裡用來剔除移動物體上的點。">RANSAC</span> 剔除移動物體後做最小二乘，就解出完整的三軸 v。橫向和垂直速度是靠射線方向的分散解出來的。</p>
+    <p>三個軸解得好不好，看射線在那個方向上張得多開。以 120° × 30° 視野、射線均勻分佈估算（示意值）：</p>
+  </section>
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>軸</th><th>射線分量平方的平均</th><th>相對誤差（前進 = 1）</th></tr></thead>
+      <tbody>
+        <tr><td class="name">前進 x</td><td class="num">0.71</td><td class="num">1</td></tr>
+        <tr><td class="name">橫向 y</td><td class="num">0.29</td><td class="num">約 1.6 倍</td></tr>
+        <tr><td class="name">垂直 z</td><td class="num">0.02</td><td class="num">約 5.6 倍</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <section class="prose">
+    <p>1000 個內點、單點雜訊 3 cm/s 時，三軸的雜訊都在每秒幾毫米以內，實務上的瓶頸是 Doppler 的偏差。垂直方向最弱，但車子的垂直速度本來就接近 0。</p>
+    <ul>
+      <li><strong>一幀內的點不是同一瞬間量的。</strong>解一個 v 等於假設這 100 ms 內速度不變，得到的是平均速度，大約對應幀的中間時刻。車子有慣性：急煞 8 m/s² 時 100 ms 內速度只變 0.8 m/s，用平均速度去畸變的位置誤差最大是 aT²/8 ≈ 1 cm。</li>
+      <li><strong>不要在一幀內多解一個加速度。</strong>前向 FMCW 的掃描時間幾乎等於仰角（見下面的單幀畸變），「前進加速度 × 時間」那一欄和「垂直速度 × 射線的 z 分量」那一欄幾乎平行，兩者分不開<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>。要嚴格處理就用連續時間估測，見下面的 <code>steam_icp</code>。</li>
+      <li><strong>用這一幀的 Doppler，不用上一幀的匹配結果。</strong>延遲本身影響不大：上一幀的運動落後約 100 ms，加速度 3 m/s² 時去畸變誤差最多約 3 cm。差別在來源：上一幀的速度是掃描匹配估出來的。隧道裡匹配沿行進方向退化、低估速度（<a href="https://arxiv.org/abs/2209.03304">Picking Up Speed</a> 的 Fig. 7），拿它去畸變會讓下一幀也修錯；25 m/s 下低估 20%，幀邊緣的誤差就到 0.5 m。Doppler 不依賴幾何，打斷這個迴圈。</li>
+    </ul>
+
+    <h2>去畸變</h2>
+    <p>驅動一邊收 UDP 封包一邊累積，收滿一幀（10 Hz 約 100 ms）才輸出一個點雲。每個點用的是它被量到那一刻感測器的座標系，同一個靜止物體先量到和後量到的點不在同一個座標系裡，所以匹配之前要先把所有點換到同一個參考時刻 t<sub>ref</sub>，這一步叫 <span class="term" data-def="Motion compensation 或 de-skew。依每個點的時間戳和估計的運動，把一幀裡所有點換到同一個時刻的感測器座標系。">去畸變</span>。點 i 在 t<sub>i</sub> 量到，Δ = t<sub>i</sub> − t<sub>ref</sub>（負數），v、ω 在一幀內不變時：</p>
+    <pre class="code">p_ref = Exp(ω·Δ) · p_i + v·Δ</pre>
+    <p>車子往前開，越早量到的點，到了 t<sub>ref</sub> 應該看起來越近，所以加上 v·Δ。嚴格的寫法是 SE(3) 的指數映射，100 ms 內用一階近似就夠。t<sub>ref</sub> 通常取幀結束的時刻，輸出的 pose 最新。</p>
+    <p>純 FMCW、沒有 IMU 時，每一幀照這個順序：</p>
+    <ol>
+      <li>確認每個點都有時間戳 t<sub>i</sub>。</li>
+      <li>用這一幀的 Doppler 解 v。這一步不需要先去畸變：每個點量的就是它自己那一刻的徑向速度。</li>
+      <li>ω 用上一幀匹配算出來的；第一幀當 0。</li>
+      <li>用 v 和 ω 套上面的公式，把每個點換到 t<sub>ref</sub>。</li>
+      <li><span class="term" data-def="把空間切成固定大小的立方格，每格只留一個代表點，讓各處的點密度一致。">voxel</span> 降採樣後對局部地圖匹配，得到這一幀的 pose。</li>
+      <li>可選：用新 pose 算出的 ω 重做一次第 4、5 步，再把去畸變後的點加進局部地圖。</li>
+    </ol>
+    <p>有陀螺儀時，第 3 步換成積分陀螺儀，v 和 ω 都是這一幀量到的。</p>
+    <p>Autoware 的 <a href="https://github.com/autowarefoundation/autoware_universe/blob/main/sensing/autoware_pointcloud_preprocessor/docs/distortion-corrector.md"><code>distortion_corrector</code></a> 現成做第 4 步，輸入 <span class="term" data-def="ROS 的 Twist 訊息：線速度和角速度各三軸。Autoware 的 twist estimator 輸出的就是它。">twist</span>（可選 IMU，用陀螺儀換掉 twist 的角速度）。2D 模式只用前進速度和偏航率，3D 模式用全部分量，處理時間多 50%，文件建議過減速丘這類情況用 3D。它把點校正到第一個點的時刻，並假設點依時間排序；驅動如果一排一排輸出、時間戳在換排時倒退，要先排序。Doppler 的線速度和 LO 的偏航率包成一個 twist 就能餵給它。</p>
+    <ul>
+      <li><strong>幀時間戳的定義。</strong>header 上的時間可能是第一個點、最後一個點或驅動發布的時刻；逐點時間可能是絕對時間或相對 header 的偏移。搞錯的話整幀用錯的時間去畸變，輸出的 pose 也對到錯的時刻，下游融合多出一段看不見的延遲。</li>
+      <li><strong>不要去畸變兩次。</strong><code>steam_icp</code>、CT-ICP、FAST-LIO2 會讀逐點時間戳、自己在內部去畸變。前處理做過的話，要把所有點的時間戳改成 t<sub>ref</sub>，或者不做前處理、直接交給它們。</li>
+      <li><strong>移動物體修不好，也不用修。</strong>公式假設點是靜止的，前車的點修完還是糊，但它們會被 RANSAC 或匹配的 robust loss 當成離群值剔掉。</li>
+    </ul>
+
+    <h2>前向 FMCW 的掃描和單幀畸變</h2>
+    <p>一種常見的前向 FMCW 光達由三個元件組成：</p>
+    <ul>
+      <li><strong>矽光子光學模組</strong>：雷射、<span class="term" data-def="頻率隨時間線性掃過一段範圍的雷射訊號。FMCW 用上升和下降兩段 chirp 同時解出距離和徑向速度。">chirp</span> 調變、相干接收都做在晶片上，同時打出 N 道沿垂直排成一列的光束。每道光束要停一段完整的 chirp 才解得出距離和徑向速度，所以靠多通道並行把點率堆上去。</li>
+      <li><strong>polygon（快軸，水平）</strong>：多面鏡以固定的高速旋轉，每轉過一面就把光束列從左掃到右一次，就是一條線。面和面交界的地方有一段死區。</li>
+      <li><strong>galvo（慢軸，垂直）</strong>：擺動鏡慢慢改變光束列的仰角，一個 galvo 週期填滿整個視野，就是一幀。</li>
+    </ul>
+  </section>
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th>旋轉機械式</th><th>polygon 加 galvo</th></tr></thead>
+      <tbody>
+        <tr><td class="name">時間主要對應</td><td>方位角（掃一圈是一幀）</td><td>仰角（galvo 慢慢掃過去）</td></tr>
+        <tr><td class="name">一條線內</td><td>垂直的各線同時出</td><td>從左到右，不到 1 ms</td></tr>
+        <tr><td class="name">畸變長相</td><td>起點和終點接不起來的接縫</td><td>上下錯位，像相機的 rolling shutter</td></tr>
+        <tr><td class="name">ring 欄位</td><td>有，整齊的 range image</td><td>通常沒有，掃描線本身是彎的</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <section class="prose">
+    <p>10 Hz 時，最上面和最下面那條線相差將近 100 ms。量級（示意值）：</p>
+    <ul>
+      <li><strong>前進</strong>：時速 100 公里時一幀內走了約 2.8 m，先掃到和後掃到的兩排前後錯開。</li>
+      <li><strong>轉彎</strong>：偏航率 0.2 rad/s 時一幀內轉 1.15°，50 m 外約 1 m 的水平剪切。</li>
+      <li><strong>顛簸的 pitch</strong>：車身 pitch 在一幀內變 0.5°，50 m 外上下差約 0.4 m。慢軸剛好是 pitch 方向，這種垂直拉伸和「這面牆本來就比較高」分不出來；1–2 Hz 的 pitch 振動，等速模型也追不上。沒有陀螺儀時只能靠估計去猜<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>。</li>
+    </ul>
+    <p>沒有 ring 欄位，所以不要用依賴 ring 或 range image 的方法：LeGO-LOAM、LIO-SAM，以及 LOAM 系沿掃描線找邊和平面特徵的做法。直接把點對到地圖、不抽特徵的方法都可以：KISS-ICP、FAST-LIO2、<code>steam_icp</code>、GLIM。</p>
+    <p>這類光達常見的是垂直解析度可以調、水平不行：水平由 polygon 決定，轉速和 chirp 時間把每條線的點距鎖死；垂直由 galvo 決定，擺動波形可以程式化，在某段仰角走慢一點，線就排得密。polygon 每秒掃出的線數固定，所以每幀線數 = polygon 線率 ÷ 幀率，提高垂直解析度只能從三個地方換：ROI 外變疏、縮小垂直視野、降低幀率<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>。對後端的影響：</p>
+    <ul>
+      <li><strong>時間和仰角不再是線性關係。</strong>每一種設定各有一張時序表，逐點時間戳更是硬需求；錄資料時每一幀都要記下當時的設定。</li>
+      <li><strong>降幀率時畸變等比例放大。</strong>5 Hz、時速 100 公里時一幀內走 5.6 m，里程計的更新率也跟著降。</li>
+      <li><strong>點密度不均讓匹配偏向密的那一段。</strong>匹配的目標函數對每個點加總，匹配前先 voxel 降採樣把密度拉平。</li>
+      <li><strong>Doppler 的 RANSAC 也被密的那一段主導。</strong>ROI 放在地平線附近時，高速公路上那一段正好塞滿前車，「靜止點佔多數」更容易不成立。解速度之前照角度格均勻抽樣<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>。</li>
+      <li><strong>不要為了遠處加密丟掉地面。</strong>地面點是 z、pitch、roll 的主要幾何約束；30° 視野時射線的 z 分量最大約 0.26，視野再縮，Doppler 對垂直速度的觀測更弱。</li>
+    </ul>
+    <p>收資料、比里程計、建圖都用同一組凍結的設定，否則比出來的差異分不清是演算法還是設定造成的。建議先用垂直視野不縮、幀率不降、線平均分佈的那組，ROI 加密留到之後當成獨立的變數去測。</p>
+    <p>Doppler 的偏差也和掃描結構有關。polygon 的鏡面在轉，光打在鏡面上的位置一旦不在「轉軸到該面的垂足」，鏡面沿法向量就有速度，給每個點加上一個隨水平掃描角線性變化的 Doppler 偏移；量級可能到每秒公尺級，遠大於 3 cm/s 的量測精度，所以廠商一定在內部補償，但殘差會跟著掃描角和鏡面走<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>。<a href="https://arxiv.org/abs/2303.06511">Need-for-Speed</a> 必須對每個方位角、仰角格各學一組偏差，很可能就是這類殘差。兩個簡單的驗收：</p>
+    <ul>
+      <li><strong>靜止場景</strong>：車子停著錄一段，把徑向速度照水平角、仰角、線號畫出來。理想上全是 0，有條紋或以鏡面數為週期的起伏就要校正。galvo 的速度隨設定改變時，每一種設定各錄一段。</li>
+      <li><strong>大平牆</strong>：鏡面的角度誤差會讓距離出現以鏡面數為週期的偏差，看平面擬合的殘差有沒有週期。這屬於感測器內參，應該由原廠校好。</li>
+    </ul>
+    <p>要向原廠確認的事：</p>
+    <ol>
+      <li>有沒有逐點時間戳、精度多少、幀時間戳的定義是什麼、支不支援 <span class="term" data-def="Precision Time Protocol（IEEE 1588）。透過網路把各裝置的時鐘同步到次微秒級。">PTP</span>。</li>
+      <li>galvo 的波形是鋸齒（單向加回掃）還是三角（來回）；幀切在哪裡；相鄰兩幀的掃描方向會不會相反。</li>
+      <li>幾個通道並行，各通道之間有沒有時間偏移。</li>
+      <li>Doppler 有沒有補償鏡面運動、補償後的殘差規格、會不會隨溫度變化。</li>
+      <li>輸出的 XYZ 有沒有校正鏡面誤差和掃描線彎曲。</li>
+      <li>提高垂直解析度時換掉的是什麼；設定能不能在執行中切換、會不會出現半幀、資料流裡有沒有記錄每一幀的設定。</li>
+    </ol>
+    <p>第 1 題不及格的光達，後面的里程計比較沒有意義。</p>
+
+    <h2>車輛運動學模型</h2>
+    <p>前輪轉向的車，約束點放在後軸中點（Autoware 的 <code>base_link</code> 定在這裡再投影到地面）。理由是後輪不會橫著滑：輪胎純滾動時，接地點的速度只能沿著輪子的朝向，後輪不轉向，左右兩個接地點的橫向速度都是 0。車身是剛體，只看平面運動、偏航率為 ω，車身座標裡縱向位置 x、橫向位置 y 那一點的速度是：</p>
+    <pre class="code">v_縱(x, y) = v_縱0 − ω·y
+v_橫(x, y) = v_橫0 + ω·x</pre>
+    <p>橫向速度只和 x 有關，左右後輪的 x 相同，所以後軸整條線上的橫向速度都是 0。選中點是因為 y = 0 那裡的縱向速度剛好是左右輪速的平均。這也是 <span class="term" data-def="前輪轉向的幾何設計：兩個前輪的轉角讓它們的垂線和後軸延長線交在同一點，也就是瞬時旋轉中心，轉彎時四個輪子都不橫向滑動。">Ackermann 轉向幾何</span>：瞬時旋轉中心落在後軸延長線上。往前 x 的點橫向速度是 ω·x，所以裝在車頭的光達轉彎時一定有橫向速度。</p>
+    <p>狀態（x, y, θ）是後軸中點的位置和航向，輸入是後軸中點的前進速度 v 和偏航率 ω，dt 內不變時：</p>
+    <pre class="code">θ' = θ + ω·dt
+x' = x + v·dt·cos(θ + ω·dt/2)
+y' = y + v·dt·sin(θ + ω·dt/2)</pre>
+    <p>取中間航向的版本不會除以 0，直線也適用，和精確的圓弧解只差一個 sin(φ)/φ 的比例，φ = ω·dt/2；ω = 0.2 rad/s、dt = 0.1 s 時相差十萬分之二。只用 cos θ 的一階版本，轉彎時誤差會累積。</p>
+  </section>
+  <details>
+    <summary>證明：取中間航向的版本和圓弧解只差 sin(φ)/φ</summary>
+    <div class="prose">
+      <p>v、ω 不變時，車子走一段半徑 R = v/ω 的圓弧，轉過的角度是 ω·dt。精確解是：</p>
+      <pre class="code">x' = x + (v/ω)·[ sin(θ') − sin(θ) ]
+y' = y − (v/ω)·[ cos(θ') − cos(θ) ]</pre>
+      <p>圓弧兩端的弦長是 2R·sin(ω·dt/2)，弦的方向是起點和終點航向的平均 θ + ω·dt/2，所以精確的位移是弦長乘上（cos(θ + ω·dt/2), sin(θ + ω·dt/2)）這個單位向量；用和差化積展開上面兩式也得到同樣的結果。中間航向的版本方向相同，只是把弦長寫成 v·dt = 2R·φ。兩者長度的比例是 sin(φ)/φ ≈ 1 − φ²/6。</p>
+    </div>
+  </details>
+  <section class="prose">
+    <p>v、ω 和感測器量到的速度之間是剛體的速度關係。感測器裝在後軸中點前方 l<sub>x</sub>、左方 l<sub>y</sub>，把 Doppler 解出的感測器速度轉到車身座標，記成 (v<sub>s,x</sub>, v<sub>s,y</sub>)：</p>
+    <pre class="code">v_s,x = v − ω·l_y
+v_s,y = ω·l_x</pre>
+    <p>感測器裝在中線上時 v 就是 v<sub>s,x</sub>。ω 原則上可以用 v<sub>s,y</sub> / l<sub>x</sub> 算，就是 <a href="../doppler/">FMCW Doppler</a> 那一頁的力臂解，但它對側滑和 Doppler 偏差很敏感。力臂的縱向距離量錯 δx，就會變成 ω·δx 的橫向速度誤差：0.2 rad/s 時量錯 10 cm 就是 2 cm/s，和單點雜訊同量級。後軸位置要照車廠規格實際量。</p>
+  </section>
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th>假設</th><th>什麼時候破</th><th>影響</th></tr></thead>
+      <tbody>
+        <tr><td class="name">平面運動</td><td>坡道轉折、顛簸、減速丘</td><td>修不到 pitch，前向 FMCW 的慢軸剛好是 pitch 方向</td></tr>
+        <tr><td class="name">後軸不側滑</td><td>高速過彎、濕滑路面、後輪轉向的車</td><td>側滑角 0.5°、25 m/s 時約 0.2 m/s 沒算進去（示意值）</td></tr>
+        <tr><td class="name">dt 內 v、ω 不變</td><td>幾乎不破：dt 只有 0.1 s</td><td>可以忽略</td></tr>
+        <tr><td class="name">座標系固定在地面</td><td>不是真正的慣性座標系</td><td>車輛尺度下可以忽略</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <section class="prose">
+    <p>約束要加在後軸。直接把感測器的橫向速度設成 0，等於丟掉轉彎時真實存在的 ω·l<sub>x</sub>（3 m 力臂、0.2 rad/s 就是 0.6 m/s），去畸變和偏航率都會錯。實務上去畸變和里程計用三軸自由解，約束版拿來做檢查，或在動態點太多、RANSAC 不穩時當備援。把自由解出的速度換到後軸，後軸的橫向速度就是側滑的估計值：平常接近 0，明顯不為 0 代表外參錯了、正在側滑或 Doppler 有偏差，三種都值得報警<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>。</p>
+    <p>2D 模型的位置在融合和規劃：Autoware 的 <code>ekf_localizer</code> 主模型只有（x, y, yaw）三個狀態，z、roll、pitch 各用一個 1D 濾波器跟著 NDT<span class="sn">它的文件寫明：EKF 只考慮（x, y, yaw）三個狀態，上坡時會像陷進地面，所以依 pitch 另外修正 z。</span>。里程計前端和建圖要用 3D：點雲本身是 3D 的，前方的路面是斜的，壓成 2D 去匹配在坡道上就錯。</p>
+
+    <h2>實作：steam_icp 和基線</h2>
+    <p><a href="https://github.com/utiasASRL/steam_icp"><code>steam_icp</code></a> 是多倫多大學 ASRL 的 LiDAR 里程計，建在他們的連續時間狀態估測函式庫 STEAM 上。它只做里程計，沒有回環和全域位姿圖，建圖要另外接後端。</p>
+    <ul>
+      <li><strong>速度在狀態裡</strong>：估的是一條連續時間的軌跡，用 <span class="term" data-def="Gaussian process 運動先驗：把軌跡當成隨機過程，假設加速度是白雜訊，任意時刻的 pose 和速度都能從前後的狀態內插出來。">Gaussian process 等速先驗</span>，狀態是每個時刻的 pose 加速度。Doppler 量的是速度，每個點的徑向速度直接當一條殘差，和點到平面殘差在同一個最佳化裡解。</li>
+      <li><strong>沒有 IMU 也能去畸變</strong>：每個點按自己的時間戳在連續軌跡上內插 pose，去畸變是最佳化的一部分。</li>
+      <li><strong>參考是 voxel 局部地圖</strong>，結構和 CT-ICP 相近。</li>
+      <li><strong>授權</strong>：MIT。</li>
+    </ul>
+    <p>repo 現況（2026 年 12 月 16 日查，master 最後 commit 是 2026 年 2 月 11 日）：master 的 <code>steam_icp.cpp</code> 有 Doppler 殘差（<code>use_rv</code>）但不讀 IMU；<code>steam_lo.cpp</code>、<code>steam_lio.cpp</code> 支援陀螺儀和 IMU，沒有光達的 Doppler 項<span class="sn">README 說 Picking Up Speed 的程式碼在 <code>picking_up_speed</code> 分支；master 的 <code>steam_icp.cpp</code> 也保留了同樣的 Doppler 殘差。</span>。「Doppler 加陀螺儀」的組合要自己寫，雷達版的 <code>steam_ro.cpp</code> 已經做了 Doppler 加 IMU，可以當範本。它是研究程式碼：Docker 建置、ROS 2 Galactic（已停止支援）、執行方式是讀資料集，上車要把核心抽出來自己包。</p>
+    <p>PCL 的 NDT 兩兩匹配（每一幀只對上一幀）可以當最便宜的基線，不適合當主方案：</p>
+    <ul>
+      <li><strong>漂得快</strong>：每一步的誤差直接累積。Picking Up Speed 裡逐幀、沒有局部地圖的 Doppler-ICP，高速公路是 3.00%，有局部地圖的 STEAM-DICP 是 0.36%<span class="term" data-def="作者在自己的論文裡報告的數字。">【論文自報】</span>。</li>
+      <li><strong>Doppler 進不去</strong>：NDT 只估 pose，Doppler 只能在下游用 EKF 鬆耦合。PCL 的 NDT 不給共變異數，隧道裡退化方向的解是雜訊，濾波器分不出該不該信它。</li>
+      <li><strong>沒有去畸變</strong>：要自己先用等速模型修。</li>
+      <li><strong>旋轉全靠匹配</strong>：兩兩匹配的航向雜訊累積成航向漂移，再變成側向誤差。</li>
+    </ul>
+    <p>NDT 適合的位置是程式 3：預建地圖本身是全域一致的參考，沒有兩兩匹配的累積問題。</p>
+    <p>比較的做法是同一批資料、同一條參考軌跡跑四種：PCL NDT 兩兩匹配、KISS-ICP（局部地圖，沒有 Doppler）、<code>steam_icp</code> 關掉 Doppler、<code>steam_icp</code> 開 Doppler。前兩者的差別是局部地圖的價值，後兩者的差別是 Doppler 的價值。要分場景看：幾何足夠的高速公路路段有沒有 Doppler 幾乎一樣（0.35% 對 0.36%<span class="term" data-def="作者在自己的論文裡報告的數字。">【論文自報】</span>），差距集中在隧道和看不遠的高速公路，資料裡少了這些場景就會得出「NDT 就夠了」的錯誤結論。</p>
+
+    <h2>程式 3：定位</h2>
+    <ul>
+      <li><strong>地圖匹配</strong>：Autoware 的 <code>ndt_scan_matcher</code> 把去畸變後的點雲對 3D 地圖，輸出 6 自由度的 pose。<span class="term" data-def="Normal distributions transform。把地圖切成格子，每格用一個常態分佈描述點的分佈，再找讓這一幀的點在這些分佈下機率最大的 pose。">NDT</span> 的收斂範圍小，初值差太多會收斂到錯的地方，所以要程式 2 給初始猜測。</li>
+      <li><strong>初值</strong>：<code>pose_initializer</code> 拿 GNSS 或人工給的粗位姿交給 NDT 對齊；一般 GNSS 的公尺級就夠。</li>
+      <li><strong>融合</strong>：EKF 用 NDT 的 pose 做量測更新，用 twist 做預測。純 FMCW 時 twist 的 ω 來自程式 2；有 IMU 時來自陀螺儀，程式 2 的局部地圖匹配可以待命。</li>
+      <li><strong>風險</strong>：前向視野的 NDT 比 360° 的配置脆弱，看到的結構少，退化方向也比較多。地圖是 360° 機械式建的、車上是前向 FMCW 時，這一點要實測<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>。</li>
+    </ul>
+
+    <h2>程式 1：建圖和 PPK</h2>
+    <p>地圖一定是 3D 的：道路有坡、有高架、有多層停車場，2D 地圖在匝道和上下層重疊的地方會壞掉。專門做地圖的團隊，骨幹通常是高階 GNSS/INS 加離線後處理，LiDAR 匹配和回環只用來補 GNSS 差的路段，最後人工檢查<span class="term" data-def="撰寫這份調研的 Claude 根據證據所做的推論，沒有直接的 benchmark 支撐。">【工程判斷】</span>。後處理的 GNSS 叫 <span class="term" data-def="Post-processed kinematic。和 RTK 一樣用基地站修正載波相位做到公分級，差別是收完資料才一起解算。">PPK</span>，原理和 <span class="term" data-def="Real-time kinematic。基地站即時把修正量傳給移動站，用載波相位做到公分級。">RTK</span> 一樣，差在什麼時候修正：</p>
+  </section>
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th>RTK</th><th>PPK</th></tr></thead>
+      <tbody>
+        <tr><td class="name">修正時機</td><td>即時：基地站透過電台或 NTRIP 傳修正量</td><td>事後：車上和基地站各自錄原始觀測量，收完一起算</td></tr>
+        <tr><td class="name">需要連線</td><td>要，斷線就退回公尺級</td><td>不用</td></tr>
+        <tr><td class="name">時間方向</td><td>只能往前算</td><td>往前、往後各算一次再合併</td></tr>
+        <tr><td class="name">車上即時定位</td><td>能</td><td>不能，只用在建圖和參考軌跡</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <section class="prose">
+    <ul>
+      <li><strong>出隧道比較快恢復。</strong>RTK 在訊號中斷後要重新解整數模糊度，出隧道後可能要幾秒到幾十秒才回到公分級；PPK 可以從隧道另一頭的好訊號倒著算回來。</li>
+      <li><strong>沒有斷線問題，也能用事後才發布的精密星曆和時鐘。</strong></li>
+      <li><strong>和 INS 一起後處理效果最好。</strong>Applanix POSPac、NovAtel Inertial Explorer 這類軟體把 GNSS 和 IMU 緊耦合，做前後雙向平滑；訊號短暫中斷時由 IMU 撐住，兩頭的 GNSS 好解夾住中間那段。</li>
+      <li><strong>要準備的東西。</strong>車上的接收機要能錄原始觀測量（虛擬距離和載波相位，一般輸出成 <span class="term" data-def="Receiver Independent Exchange Format。GNSS 原始觀測量的通用交換格式，後處理軟體都讀它。">RINEX</span>）；基地站可以自己架，或下載同一時段的 <span class="term" data-def="Continuously operating reference station。長期固定運作的 GNSS 基準站，很多政府和商業單位提供它們的資料。">CORS</span> 資料，基線越短越準<span class="sn">常見的經驗值是誤差約 1 cm 加上每公里 1 mm，一般建議基線在 10–30 km 以內。</span>。開闊天空下水平 1–2 cm、垂直 2–3 cm 的量級，都市峽谷和長隧道會變差。</li>
+    </ul>
+    <p>建圖的流程：建圖車錄光達和 GNSS/INS 原始資料；程式 2 離線重跑得到相對運動；GTSAM 位姿圖把 PPK 軌跡當位置約束、里程計當相對約束、回環當閉合約束一起最佳化（回環用半徑搜尋，Scan Context 禁止商用）；照最佳化後的軌跡把點雲疊成地圖、人工檢查後切塊。沒有 IMU 的里程計最弱的是 z 和 pitch：pitch 的小偏差乘上行駛距離就是高度漂移，上面 Autoware 的比較裡 z 也是最差的軸。車上定位時這會被重力對齊的地圖修掉，建圖時躲不掉，所以建圖車上那套 GNSS/INS 最主要補的是 z 和 pitch。</p>
+    <p>同一套設備錄下的 PPK 軌跡也是評估程式 2 的參考真值。</p>
+
+    <h2>純 FMCW、沒有 IMU：現在先做什麼</h2>
+    <ol>
+      <li><strong>定需求。</strong>產品要不要全域位置。只需要自車運動的話，只做程式 2，程式 1 和程式 3 都不用做。</li>
+      <li><strong>收資料。</strong>測試車上加一套 GNSS/INS 一體機（租或借），和光達一起錄，事後做 PPK。路線涵蓋隧道、看不遠的高速公路、跟大車塞車、顛簸路段，掃描設定先凍結一組。沒有參考軌跡，後面的比較都做不了。</li>
+      <li><strong>驗感測器。</strong>逐點時間戳、靜止場景的 Doppler 偏差、平牆的週期性誤差。時間戳不及格的光達先別往下做。</li>
+      <li><strong>比里程計。</strong>上面的四種跑法分場景看相對誤差；廠商自帶的自車運動輸出如果拿得到，也一起比<span class="sn">Aeva 的產品頁宣稱靠逐點速度就能估 6 自由度的自車運動，不需要 IMU 或 GPS。這是廠商自家軟體的說法，原理上要由 Doppler 補平移、掃描匹配補旋轉，沒有獨立驗證。</span>。</li>
+      <li><strong>評估 IMU。</strong>消費級 6 軸 MEMS（BMI088 這種等級）便宜，補得上 ω、重力方向和顛簸時的 pitch 去畸變，有圖時也讓每一幀只需要一次匹配。用第 4 步彎道和顛簸路段的誤差決定加不加。</li>
+      <li><strong>需要全域位置才做程式 1 和程式 3。</strong>里程計穩了再做建圖和 NDT。</li>
+    </ol>
+
+    <h2>結語</h2>
+    <p>定位系統是三個程式：離線建圖、車上里程計、車上定位。車上沒有地圖時只跑里程計，有地圖時兩個一起跑，地圖匹配失效就退回里程計。純 FMCW、沒有 IMU 時，Doppler 補得了線速度、補不了角速度，所以旋轉的去畸變落後一幀，有圖時每一幀也得做兩次匹配；建圖則要靠建圖車上的 GNSS/INS 和 PPK 撐住 z 和 pitch。</p>
+    <p>方法和基準證據見<a href="../methods/">選型</a>，Doppler 速度的解法和可觀性見 <a href="../doppler/">FMCW Doppler</a>，Autoware 堆疊和 IMU 規格見<a href="../stack/">量產堆疊與 IMU</a>。</p>
+    <p>方塊圖沒有畫時間同步和外參校正，這兩件事在每個方塊之前都要先做對；兩顆光達同時上車的融合、地圖更新的流程也不在這一頁。掃描結構寫的是一種常見架構，各家實際的通道數、波形和 Doppler 補償要向原廠確認。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+</main>
+
+<script>
+// ---- Diagram geometry (viewBox 1000 × 600). Blocks are boxes; pills are single-line outputs. ----
+const BL = {
+  lidar:   { x: 20,  y: 50,  w: 150, h: 60, t: 'FMCW 光達', s: '點雲、徑向速度、逐點時間' },
+  imu:     { x: 20,  y: 150, w: 150, h: 52, t: 'IMU', s: '選配：陀螺儀、加速度計' },
+  ins:     { x: 20,  y: 405, w: 150, h: 52, t: 'GNSS/INS', s: '只裝在建圖車' },
+  dop:     { x: 220, y: 50,  w: 150, h: 52, t: 'Doppler 速度', s: 'RANSAC 加最小二乘 → v' },
+  desk:    { x: 430, y: 50,  w: 150, h: 52, t: '去畸變', s: '每個點換到 t_ref' },
+  twist:   { x: 220, y: 150, w: 150, h: 52, t: 'twist', s: 'v 加 ω' },
+  match:   { x: 430, y: 150, w: 150, h: 52, t: '局部地圖匹配', s: '6 自由度' },
+  lmap:    { x: 220, y: 250, w: 150, h: 52, t: '局部地圖', s: '最近幾秒的點' },
+  out_odom:{ x: 430, y: 262, w: 150, h: 40, t: 'odom → base_link', pill: true },
+  ndt:     { x: 650, y: 50,  w: 150, h: 52, t: 'NDT 地圖匹配', s: '對預建地圖，6 自由度' },
+  gnss:    { x: 830, y: 50,  w: 130, h: 52, t: 'GNSS', s: '開機初值，公尺級即可' },
+  ekf:     { x: 650, y: 150, w: 150, h: 52, t: 'EKF 融合', s: '(x, y, yaw) 為主' },
+  vm:      { x: 830, y: 150, w: 130, h: 52, t: '車輛模型', s: '後軸中點的 v、ω' },
+  out_map: { x: 650, y: 262, w: 150, h: 40, t: 'map → odom', pill: true },
+  rec:     { x: 220, y: 405, w: 150, h: 52, t: '錄製', s: '點雲加 GNSS 原始資料' },
+  offlo:   { x: 430, y: 405, w: 150, h: 52, t: '離線里程計', s: '程式 2 重跑' },
+  graph:   { x: 650, y: 405, w: 150, h: 52, t: '位姿圖', s: 'PPK、里程計、回環' },
+  pcd:     { x: 830, y: 405, w: 130, h: 52, t: '點雲地圖', s: '重力對齊、人工 QA' },
+};
+const DESC = {
+  lidar: '每個點有位置、徑向速度和逐點時間戳。前向視野，掃描時間主要對應仰角，一幀的上下兩端相差將近 100 ms。',
+  imu: '選配。陀螺儀給 ω（旋轉去畸變、偏航率），加速度計給重力方向。消費級 6 軸 MEMS 就夠用。',
+  ins: '建圖車上的 GNSS/INS 一體機，錄原始觀測量做 PPK 後處理。量產車不需要。',
+  dop: '用一幀內靜止點的徑向速度解出感測器的三軸線速度 v：RANSAC 剔除移動物體，再做最小二乘。不需要資料關聯，也不需要先去畸變。',
+  desk: '依每個點的時間戳，把整幀換到同一個參考時刻：p_ref = Exp(ω·Δ)·p_i + v·Δ。',
+  twist: '把 v 和 ω 湊成一組速度。有 IMU 時 ω 來自陀螺儀；沒有時來自上一幀的掃描匹配。去畸變和 EKF 都從這裡拿速度。',
+  match: '把去畸變後的點對到局部地圖，估 6 自由度的 pose。候選實作是 steam_icp（Doppler 殘差、連續時間）和 KISS-ICP（基線）。',
+  lmap: '最近幾秒去畸變後的點做成的 voxel 地圖，邊走邊加入、遠的移除。參考本身也是估出來的，這是程式 2 誤差會累積的原因。',
+  out_odom: '程式 2 的輸出：連續、平滑、不跳，但會漂。控制看它。',
+  ndt: '把去畸變後的點對到預建地圖，輸出 6 自由度的 pose（Autoware 的 ndt_scan_matcher）。誤差不累積，但地圖過時或幾何退化時會失效。',
+  gnss: '一般 GNSS，公尺級就夠，給 NDT 開機時的粗略位置。',
+  ekf: '用 NDT 的 pose 做量測更新、用 twist 做預測。Autoware 的 ekf_localizer 主模型只有（x, y, yaw）三個狀態，z、roll、pitch 各用一個 1D 濾波器跟著 NDT。',
+  vm: '後軸中點的運動學模型，用 v、ω 推算（x, y, θ）的變化。EKF 的預測步驟就是它。',
+  out_map: '程式 3 的修正量，把漂掉的部分拉回地圖，可能會跳。規劃看它。',
+  rec: '建圖車同時錄光達點雲和 GNSS/INS 的原始觀測量（RINEX），時間要同步。',
+  offlo: '把程式 2 拿來離線重跑，得到幀和幀之間的相對運動，補 GNSS 差的路段。離線不在乎延遲，可以多迭代幾次。',
+  graph: 'GTSAM 位姿圖：PPK 軌跡當位置約束、里程計當相對約束、回環當閉合約束，一起最佳化。',
+  pcd: '照最佳化後的軌跡把點雲疊成地圖，重力對齊、人工檢查後切塊。車上的 NDT 讀它。',
+};
+// Edges: polyline points, optional label [text, x, y, anchor], fb = previous-frame feedback, both = two-way,
+// when = extra condition on (mode, sensors).
+const ED = [
+  { f: 'lidar', t: 'dop',   p: [[170, 76], [220, 76]] },
+  { f: 'lidar', t: 'desk',  p: [[170, 60], [190, 60], [190, 34], [505, 34], [505, 50]], l: ['點雲', 350, 28] },
+  { f: 'dop',   t: 'twist', p: [[295, 102], [295, 150]], l: ['v', 303, 131, 'start'] },
+  { f: 'imu',   t: 'twist', p: [[170, 176], [220, 176]], l: ['ω', 195, 170] },
+  { f: 'match', t: 'twist', p: [[430, 190], [370, 190]], l: ['ω', 400, 184], fb: true, when: (m, s) => s === 'fmcw' },
+  { f: 'twist', t: 'desk',  p: [[330, 150], [330, 125], [410, 125], [410, 85], [430, 85]] },
+  { f: 'twist', t: 'ekf',   p: [[330, 150], [330, 125], [620, 125], [620, 170], [650, 170]], l: ['v、ω', 565, 119] },
+  { f: 'desk',  t: 'match', p: [[505, 102], [505, 150]] },
+  { f: 'desk',  t: 'ndt',   p: [[580, 70], [650, 70]], l: ['點雲', 615, 64] },
+  { f: 'match', t: 'lmap',  p: [[455, 202], [455, 228], [295, 228], [295, 250]], both: true },
+  { f: 'match', t: 'out_odom', p: [[530, 202], [530, 262]] },
+  { f: 'gnss',  t: 'ndt',   p: [[830, 76], [800, 76]] },
+  { f: 'pcd',   t: 'ndt',   p: [[960, 431], [988, 431], [988, 30], [725, 30], [725, 50]], l: ['地圖', 870, 24] },
+  { f: 'ndt',   t: 'ekf',   p: [[725, 102], [725, 150]], l: ['pose', 733, 131, 'start'] },
+  { f: 'vm',    t: 'ekf',   p: [[830, 176], [800, 176]] },
+  { f: 'ekf',   t: 'out_map', p: [[725, 202], [725, 262]] },
+  { f: 'ins',   t: 'rec',   p: [[170, 437], [220, 437]] },
+  { f: 'lidar', t: 'rec',   p: [[20, 100], [8, 100], [8, 490], [270, 490], [270, 457]] },
+  { f: 'imu',   t: 'rec',   p: [[170, 194], [196, 194], [196, 419], [220, 419]], when: (m) => m === 'map' },
+  { f: 'rec',   t: 'offlo', p: [[370, 431], [430, 431]], l: ['點雲', 400, 425] },
+  { f: 'rec',   t: 'graph', p: [[330, 457], [330, 515], [725, 515], [725, 457]], l: ['PPK 軌跡', 528, 509] },
+  { f: 'offlo', t: 'graph', p: [[580, 431], [650, 431]], l: ['相對運動', 615, 425] },
+  { f: 'graph', t: 'pcd',   p: [[800, 431], [830, 431]] },
+];
+const REGIONS = [
+  { x: 200, y: 14, w: 400, h: 322, t: '程式 2：里程計前端（車上）' },
+  { x: 630, y: 14, w: 345, h: 322, t: '程式 3：定位（車上）' },
+  { x: 200, y: 360, w: 775, h: 180, t: '程式 1：建圖（離線）' },
+];
+
+const MODES = [['map', '建圖（離線）'], ['odom', '無圖：只跑里程計'], ['loc', '有圖：定位'], ['lost', '有圖但地圖匹配失效']];
+const SENS = [['fmcw', '純 FMCW 光達'], ['imu', 'FMCW 光達加 IMU']];
+const state = { m: 'loc', s: 'fmcw', sel: null };
+
+// ---- Which blocks run in each mode: on, off, standby (takes over only when falling back to odometry), fail. ----
+function blockState(id, m, s) {
+  const imu = s === 'imu';
+  const inList = (list) => list.includes(id) ? 'on' : 'off';
+  if (m === 'map') return inList(['lidar', 'ins', 'rec', 'offlo', 'graph', 'pcd', ...(imu ? ['imu'] : [])]);
+  const odo = ['lidar', 'dop', 'twist', 'desk', 'match', 'lmap', 'out_odom', ...(imu ? ['imu'] : [])];
+  if (m === 'odom') return inList(odo);
+  const loc = ['gnss', 'ndt', 'ekf', 'vm', 'out_map', 'pcd'];
+  if (m === 'loc') {
+    if (imu && ['match', 'lmap', 'out_odom'].includes(id)) return 'standby';
+    return inList([...odo, ...loc]);
+  }
+  if (['ndt', 'out_map'].includes(id)) return 'fail';
+  return inList([...odo, ...loc]);
+}
+function edgeState(e, m, s) {
+  if (e.when && !e.when(m, s)) return 'off';
+  const a = blockState(e.f, m, s), b = blockState(e.t, m, s);
+  if (a === 'off' || b === 'off') return 'off';
+  if (a === 'fail' || b === 'fail') return 'fail';
+  if (a === 'standby' || b === 'standby') return 'standby';
+  return 'on';
+}
+
+// ---- The seven questions, answered for the current choice: [text, class]. ----
+function answers(m, s) {
+  const imu = s === 'imu';
+  const A = {
+    map: [
+      ['建圖模式：離線跑程式 1，車上的兩個程式不跑', ''],
+      ['Doppler（離線重跑程式 2）', ''],
+      [imu ? '陀螺儀' : '掃描匹配；離線可以多迭代幾次', ''],
+      ['同程式 2；離線不在乎延遲，可以用連續時間估測或迭代', ''],
+      ['不需要，離線沒有即時輸出', 'off'],
+      ['PPK 軌跡當骨幹，里程計和回環補 GNSS 差的路段', 'hit'],
+      ['GNSS 中斷太久的路段靠回環和人工 QA，不行就重錄', ''],
+    ],
+    odom: [
+      ['沒有：只跑程式 2', ''],
+      ['這一幀的 Doppler', 'hit'],
+      [imu ? '陀螺儀，這一幀量到的' : '上一幀的匹配結果，落後一幀', imu ? 'hit' : 'bad'],
+      [imu ? 'Doppler 的 v 加陀螺儀的 ω，兩個都是實測' : 'Doppler 的 v（實測）加上一幀的 ω（估計）', imu ? 'hit' : ''],
+      ['程式 2 的局部地圖匹配', ''],
+      ['沒有，誤差隨距離累積', 'bad'],
+      [imu ? '匹配退化時由 Doppler 加陀螺儀撐住' : '匹配退化時平移靠 Doppler，旋轉沒有獨立來源', imu ? '' : 'bad'],
+    ],
+    loc: [
+      ['有：程式 2 和程式 3 一起跑', ''],
+      ['這一幀的 Doppler', 'hit'],
+      [imu ? '陀螺儀' : '程式 2 的掃描匹配，所以程式 2 必須一直跑', imu ? 'hit' : ''],
+      [imu ? 'Doppler 的 v 加陀螺儀的 ω' : 'Doppler 的 v 加上一幀的 ω', ''],
+      [imu ? 'EKF 用 twist 推算，LiDAR 里程計待命' : '程式 2 的局部地圖匹配', ''],
+      ['NDT 對預建地圖；開機初值來自 GNSS', 'hit'],
+      ['退回無圖：程式 2 繼續，map → odom 停止更新', ''],
+    ],
+    lost: [
+      ['有，但 NDT 匹配失效', 'bad'],
+      ['這一幀的 Doppler', 'hit'],
+      [imu ? '陀螺儀' : '程式 2 的掃描匹配', ''],
+      [imu ? 'Doppler 的 v 加陀螺儀的 ω' : 'Doppler 的 v 加上一幀的 ω', ''],
+      [imu ? '程式 2，從待命接手' : '程式 2', ''],
+      ['暫時沒有：map → odom 停在最後一次修正', 'bad'],
+      ['已經在退路上；NDT 分數恢復後重新拉回', ''],
+    ],
+  };
+  return A[m];
+}
+const QUESTIONS = ['今天有沒有可用的地圖？', '線速度 v 從哪裡來？', '角速度 ω 從哪裡來？', '去畸變用哪一組 v、ω？', '誰提供連續的 odom → base_link？', '誰把位置拉回地圖？初值從哪裡來？', '失效時退到哪裡？'];
+
+function summary(m, s) {
+  const imu = s === 'imu';
+  if (m === 'map') return '建圖是離線的：建圖車錄下光達和 GNSS/INS 的原始資料，收完再處理。車上的兩個程式在這裡不跑，但程式 2 的程式碼會被拿來離線重跑，補 GNSS 差的路段。'
+    + (imu ? '<span class="note">建圖車上的 IMU 通常就是 GNSS/INS 一體機裡那一顆，這裡單獨畫出來是為了和車上的配置對照。</span>'
+           : '<span class="note">純光達建圖如果連 GNSS/INS 都沒有，誤差會到公尺級，z 方向最差，所以這裡的 GNSS/INS 不是選配。</span>');
+  if (m === 'odom') return imu
+    ? '沒有地圖時只跑程式 2。有陀螺儀時，去畸變用的 v 來自 Doppler、ω 來自陀螺儀，兩個都是這一幀量到的，點狀的回饋用不到。'
+    : '沒有地圖時只跑程式 2。純 FMCW 時 ω 沒有獨立來源，只能用上一幀匹配的結果（點狀那條回饋），旋轉的去畸變永遠落後一幀。<span class="warn">匹配退化時，平移有 Doppler 撐住，旋轉沒有。</span>';
+  if (m === 'loc') return imu
+    ? '有地圖時可以照 Autoware 的做法：每一幀只對預建地圖做一次 NDT，EKF 用 Doppler 的 v 加陀螺儀的 ω 撐住兩次修正之間的運動，局部地圖匹配改成待命。'
+    : '有地圖時兩個程式一起跑。沒有陀螺儀，EKF 需要的 ω 只能來自程式 2 的匹配，所以每一幀要做兩次掃描匹配：一次對局部地圖，一次對預建地圖。<span class="note">切換到「FMCW 光達加 IMU」，局部地圖匹配就會改成待命。</span>';
+  return 'NDT 失效（地圖過時、幾何退化或開出範圍）時，程式 3 停止更新 map → odom，車子靠 odom → base_link 繼續走，誤差開始累積；NDT 分數恢復後再拉回來。'
+    + (imu ? '<span class="note">有 IMU 的配置，平常待命的局部地圖匹配這時接手。</span>' : '');
+}
+
+// ---- DOM ----
+const $ = (q) => document.querySelector(q);
+const NS = 'http://www.w3.org/2000/svg';
+const el = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; };
+const STATE_NAME = { on: '執行', off: '不跑', standby: '待命', fail: '失效' };
+
+function drawDiagram() {
+  const svg = $('#diag'); svg.replaceChildren();
+  const defs = el('defs', {}, svg);
+  for (const k of ['on', 'off', 'standby', 'fail']) {
+    const mk = el('marker', { id: 'ah-' + k, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse', markerUnits: 'userSpaceOnUse' }, defs);
+    el('path', { class: 'ah ' + k, d: 'M0 1 L10 5 L0 9 z' }, mk);
+  }
+  for (const r of REGIONS) {
+    const g = el('g', { class: 'region' }, svg);
+    el('rect', { x: r.x, y: r.y, width: r.w, height: r.h, rx: 6 }, g);
+    el('text', { x: r.x + 10, y: r.y + r.h - 9 }, g).textContent = r.t;
+  }
+  el('text', { class: 'glab', x: 20, y: 38 }, svg).textContent = '車上感測器';
+  el('text', { class: 'glab', x: 20, y: 393 }, svg).textContent = '建圖車';
+  // Off edges first so active ones are drawn on top where paths overlap.
+  const edges = ED.map((e) => ({ e, st: edgeState(e, state.m, state.s) }));
+  const order = { off: 0, standby: 1, fail: 2, on: 3 };
+  edges.sort((a, b) => order[a.st] - order[b.st]);
+  for (const { e, st } of edges) {
+    const d = e.p.map(([x, y], i) => (i ? 'L' : 'M') + x + ' ' + y).join(' ');
+    const attrs = { class: `edge ${st}${e.fb ? ' fb' : ''}`, d, 'marker-end': `url(#ah-${st})` };
+    if (e.both) attrs['marker-start'] = `url(#ah-${st})`;
+    el('path', attrs, svg);
+    if (e.l) el('text', { class: 'elab ' + st, x: e.l[1], y: e.l[2], 'text-anchor': e.l[3] || 'middle' }, svg).textContent = e.l[0];
+  }
+  for (const id in BL) {
+    const b = BL[id], st = blockState(id, state.m, state.s);
+    const g = el('g', { class: `blk ${st}${state.sel === id ? ' sel' : ''}`, tabindex: 0, role: 'button', 'aria-label': `${b.t}（${STATE_NAME[st]}）` }, svg);
+    el('rect', { x: b.x, y: b.y, width: b.w, height: b.h, rx: b.pill ? b.h / 2 : 4 }, g);
+    const cx = b.x + b.w / 2;
+    if (b.pill) {
+      el('text', { class: 't mono', x: cx, y: b.y + b.h / 2 + 4, 'text-anchor': 'middle' }, g).textContent = b.t;
+    } else {
+      el('text', { class: 't', x: cx, y: b.y + 21, 'text-anchor': 'middle' }, g).textContent = b.t;
+      el('text', { class: 's', x: cx, y: b.y + 39, 'text-anchor': 'middle' }, g).textContent = b.s;
+    }
+    const pick = () => { state.sel = state.sel === id ? null : id; render(); svg.querySelector(`[data-id="${id}"]`)?.focus(); };
+    g.dataset.id = id;
+    g.addEventListener('click', pick);
+    g.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); } });
+  }
+}
+
+function buttons(container, items, key) {
+  container.replaceChildren(container.firstElementChild, ...items.map(([k, label]) => {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = label;
+    b.classList.toggle('chosen', state[key] === k);
+    b.addEventListener('click', () => { state[key] = k; render(); });
+    return b;
+  }));
+}
+
+function render() {
+  buttons($('#modes'), MODES, 'm');
+  buttons($('#sens'), SENS, 's');
+  drawDiagram();
+  const mName = MODES.find(([k]) => k === state.m)[1], sName = SENS.find(([k]) => k === state.s)[1];
+  $('#diag-sub').textContent = `${mName}，${sName}`;
+  $('#steps-sub').textContent = mName;
+  $('#steps').replaceChildren(...answers(state.m, state.s).map(([a, cls], i) => {
+    const li = document.createElement('li');
+    const q = document.createElement('span'); q.className = 'q'; q.textContent = QUESTIONS[i];
+    const v = document.createElement('span'); v.className = 'a ' + cls; v.textContent = a;
+    li.append(q, v);
+    return li;
+  }));
+  let say = summary(state.m, state.s);
+  if (state.sel) {
+    const st = blockState(state.sel, state.m, state.s);
+    say += `<span class="note"><strong>${BL[state.sel].t}</strong>（這個情況：${STATE_NAME[st]}）：${DESC[state.sel]}</span>`;
+  }
+  $('#say').innerHTML = say;
+}
+render();
+</script>
+</body>
+</html>
