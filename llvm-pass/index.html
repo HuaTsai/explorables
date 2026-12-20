@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>動手寫 LLVM pass</title>
+<meta name="description" content="從跑起第一個 LLVM pass 開始，一個主題寫一個 pass：每篇有可以編譯執行的完整程式、lit 測試，和一個逐步執行的互動圖解。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../assets/site.css?v=60b5c58b">
+<script src="../assets/site.js?v=a9661b66"></script>
+<style>
+/* 這一頁特有的：系列目錄。 */
+.entries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); counter-reset: n; }
+.entries li { border-bottom: 1px solid var(--line); counter-increment: n; }
+.entry { display: flex; align-items: baseline; gap: 1rem; padding: 1.1rem 0; color: inherit; text-decoration: none; }
+.entry::before { content: counter(n, decimal-leading-zero); font-family: var(--font-mono); font-size: 0.85rem; color: var(--muted); flex: 0 0 2rem; }
+.entry:focus-visible { outline-offset: 4px; }
+.entry h2 { font-size: 1.1rem; line-height: 1.35; margin: 0; }
+.entry h2 .badge { margin-left: 0.3rem; vertical-align: 0.15em; }
+a.entry:hover h2 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.2em; }
+.entry p { margin: 0.25rem 0 0; color: var(--muted); font-size: 0.95rem; }
+.entry .text { flex: 1 1 16rem; min-width: 0; }
+.entry.todo h2 { color: var(--muted); }
+</style>
+</head>
+<body>
+<main class="page index">
+  <header>
+    <a class="back" href="../">← Explorables</a>
+    <h1>動手寫 LLVM pass</h1>
+    <p class="lead">一個主題寫一個 LLVM pass，從只讀 IR 的統計開始，再到會改寫 IR 的最佳化。每篇有可以編譯執行的完整程式和 lit 測試，中段把 pass 實際執行的過程拆成一步一步。</p>
+    <p class="read-progress" data-read-progress></p>
+  </header>
+
+  <section class="prose">
+    <h2>前置知識和環境</h2>
+    <p>讀者需要會 C++，用過 CMake，大致知道編譯器會把程式轉成中間表示再最佳化。basic block 和 CFG 不熟的話，先看 <a href="../eac/cfg/">從線性 IR 建 CFG</a>。不需要讀過 LLVM 的原始碼，也不需要寫過 pass。</p>
+    <p>範例都在 Linux 上、用從原始碼建的 LLVM 23.1.8 實際跑過；怎麼建這份 LLVM 寫在第一篇。LLVM 的 C++ API 每個版本都會變動，換版本時標頭路徑和函式簽章可能要跟著調整。</p>
+  </section>
+
+  <ul class="entries">
+    <li>
+      <a class="entry" href="first-pass/">
+        <div class="text">
+          <h2>第一個 LLVM pass</h2>
+          <p>從原始碼建 <code>opt</code>，寫一個印出函式統計的 pass，編成 plugin 載入。逐步看 <code>opt</code> 怎麼找到並執行它，換成帶 <code>optnone</code> 的 IR、前面多排一個 <code>mem2reg</code>、或沒載入 plugin 時各會發生什麼；再用 lit 和 FileCheck 寫測試。</p>
+        </div>
+      </a>
+    </li>
+    <li>
+      <div class="entry todo">
+        <div class="text">
+          <h2>常數折疊：第一個會改 IR 的 pass <span class="badge outline">待寫</span></h2>
+          <p>把 <code>add i32 2, 3</code> 換成 <code>5</code>。怎麼讓使用者改用新的值、怎麼一邊走訪一邊刪指令，改完之後 <code>PreservedAnalyses</code> 該怎麼填。</p>
+        </div>
+      </div>
+    </li>
+  </ul>
+</main>
+</body>
+</html>

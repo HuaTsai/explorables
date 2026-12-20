@@ -36,6 +36,9 @@ section { display: flex; flex-direction: column; gap: 0.75rem; }
 .mini-tree b { font-weight: 600; }
 .mini-tree .dim { color: var(--muted); }
 .mini-tree .r { color: var(--right); }
+.mini-term { margin: 0; width: 100%; font-family: var(--font-mono); font-size: 0.66rem; line-height: 1.5; overflow: hidden; }
+.mini-term b { font-weight: 600; color: var(--right); }
+.mini-term .dim { color: var(--muted); }
 .mini-chip { display: grid; grid-template-columns: repeat(6, 1fr); gap: 0.18rem; width: 100%; padding: 0.15rem 0; }
 .mini-chip i { display: block; height: 0.55rem; background: var(--line); border-radius: 1px; }
 .mini-chip i.l2 { grid-column: 1 / -1; height: 0.7rem; background: var(--right); opacity: 0.7; }
@@ -261,6 +264,19 @@ section { display: flex; flex-direction: column; gap: 0.75rem; }
           <div class="text">
             <h3>Engineering a Compiler 筆記 <span class="badge outline">系列</span></h3>
             <p>讀 Cooper 和 Torczon 的編譯器教科書時，把值得動手走一遍的演算法做成互動頁。</p>
+          </div>
+        </a>
+      </li>
+      <li>
+        <a class="entry" href="llvm-pass/">
+          <div class="glyph" aria-hidden="true">
+            <pre class="mini-term"><span class="dim">$</span> opt -passes=<b>hello-world</b>
+Hello from: sum_to
+  basic blocks: 5</pre>
+          </div>
+          <div class="text">
+            <h3>動手寫 LLVM pass <span class="badge outline">系列</span></h3>
+            <p>一個主題寫一個 LLVM pass，從只讀 IR 的統計到會改寫 IR 的最佳化，逐步看 <code>opt</code> 怎麼載入並執行自己寫的 pass。</p>
           </div>
         </a>
       </li>

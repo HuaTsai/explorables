@@ -1,0 +1,739 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第一個 LLVM pass</title>
+<meta name="description" content="從原始碼建一份 opt，寫一個只讀不改的 pass 編成 plugin 載入。逐步看 opt 從 dlopen、解析 -passes= 到對每個函式呼叫 run() 的過程，以及 optnone、mem2reg、沒載入 plugin 時各會發生什麼。">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+TC:wght@400;700&display=swap">
+<link rel="stylesheet" href="../../assets/site.css?v=60b5c58b">
+<script src="../../assets/site.js?v=a9661b66"></script>
+<style>
+/* 這一頁特有的：帶行號的原始碼、指令列、workbench 右欄的幾個小面板。 */
+.pl { display: block; }
+.code.numbered .pl::before, .pseudo .pl::before { content: attr(data-n); display: inline-block; width: 2ch; margin-right: 1.5ch; text-align: right; color: var(--muted); opacity: 0.6; }
+table.cmp.opts { min-width: 34rem; }
+
+.cmd { white-space: pre; margin-top: 0.75rem; }
+.cmd .p { color: var(--muted); user-select: none; }
+
+.work.fp-work { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); }
+.pseudo.off { opacity: 0.35; }
+.pseudo .pl.cut { text-decoration: line-through; color: var(--muted); }
+.pseudo .pl.cut.on { background: var(--miss-soft); }
+
+.pipe { padding: 0.6rem 0.75rem; display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; font-family: var(--font-mono); font-size: 0.8rem; min-height: 2.6rem; }
+.pipe .none { font-family: var(--font-body); color: var(--muted); font-size: 0.85rem; }
+.pipe .pass { border: 1px solid var(--line); border-radius: 3px; padding: 0.05rem 0.5rem; background: var(--bg); }
+.pipe .pass.new { border-color: var(--hit); background: var(--hit-soft); }
+.pipe .pass.cur { background: var(--mark); border-color: var(--ink); font-weight: 600; }
+.pipe .arrow { color: var(--muted); }
+
+.fns { padding: 0.4rem 0.75rem 0.6rem; overflow-x: auto; }
+.fns table { border-collapse: collapse; width: 100%; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+.fns th, .fns td { text-align: left; padding: 0.3rem 0.7rem 0.3rem 0.3rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.fns th { font-size: 0.74rem; color: var(--muted); }
+.fns td { font-family: var(--font-mono); }
+.fns tr.cur td { background: var(--mark); }
+.fns td.chg { color: var(--hit); font-weight: 600; }
+.fns td.run { font-weight: 600; }
+.fns td.done { color: var(--hit); }
+.fns td.skip { color: var(--miss); font-weight: 600; }
+.fns .none { color: var(--muted); font-size: 0.85rem; padding: 0.3rem 0; }
+
+.ir { max-height: 23rem; overflow: auto; }
+.ir .pl::before, .out .pl::before { content: none; }
+.ir .cm { color: var(--muted); }
+.out { min-height: 6.5rem; }
+.out .pl.err { color: var(--miss); font-weight: 600; }
+.out .none { font-family: var(--font-body); color: var(--muted); }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <a class="back" href="../">← 動手寫 LLVM pass</a>
+    <h1>第一個 LLVM pass</h1>
+    <p class="lead">從原始碼建一份自己的 <code>opt</code>，寫一個只讀不改的 pass，編成 <code>.so</code> 讓 <code>opt</code> 載入執行。程式本身不到四十行，這一頁要看清楚的是它周圍的機制：<code>opt</code> 怎麼找到你的 pass、什麼情況下會安靜地跳過它、為什麼 plugin 一定要和 <code>opt</code> 用同一份 LLVM 編。中段可以逐步執行一次 <code>opt</code>，換不同的指令看結果。</p>
+  </header>
+
+  <section class="prose">
+    <h2>pass、opt 和 plugin</h2>
+    <p>LLVM 的最佳化器是一串 <span class="term" data-def="最佳化器裡做一件事的一個單位：分析程式，或改寫它。常數折疊、inline、mem2reg 各是一個 pass。">pass</span>。每個 pass 拿到一段 <span class="term" data-def="intermediate representation，中間表示。編譯器前端把原始碼翻成 IR，最佳化都在 IR 上做，後端再把 IR 翻成機器碼。LLVM IR 的文字格式副檔名是 .ll。">IR</span>，做一件事：有的只讀，算出一些資訊；有的動手改寫。把 pass 依序排起來就是一條 <span class="term" data-def="依序執行的一串 pass。-O2 是 LLVM 預先排好的一條；也可以自己用 -passes= 指定。">pipeline</span>，<code>clang -O2</code> 做的事就是讓 IR 走過一條排好的 pipeline。負責照順序執行它的元件叫 <span class="term" data-def="負責執行 pipeline 的元件：依序對每個函式呼叫每個 pass 的 run()，並管理分析結果的快取。LLVM 有新舊兩套，現在用的是新版，簡稱 New PM。">pass manager</span>。</p>
+    <p><code>opt</code> 是單獨把這一段拿出來用的命令列工具：給它一個 <code>.ll</code> 檔和 <code>-passes=</code> 指定的 pipeline，它把 IR 讀進來、跑完、輸出。開發 pass 時幾乎都用它，因為可以只跑一個 pass，輸入輸出都是看得懂的文字。</p>
+    <p>自己的 pass 有兩種放法。一種是直接加進 LLVM 的原始碼樹，改完要重建 LLVM。另一種是 <span class="term" data-def="不放進 LLVM 原始碼樹、獨立編譯的 pass。編成動態函式庫，執行時才讓 opt 或 clang 載入。">out-of-tree plugin</span>：pass 寫在自己的專案裡，編成一個 <code>.so</code>，用 <code>opt -load-pass-plugin</code> 在執行時載入。這一頁用第二種，LLVM 只要建一次，之後改 pass 只重編那個 <code>.so</code>。</p>
+    <p>這一頁的 pass 叫 <code>hello-world</code>，對每個函式印出名稱、參數個數、<span class="term" data-def="一段從頭執行到尾、中間沒有分支進出的指令。最後一條一定是 br、ret 這類決定下一步去哪的指令。">basic block</span> 數和指令數，不修改 IR<span class="sn">網路上不少教學讓 pass 繼承 <code>FunctionPass</code>、用 <code>RegisterPass</code> 註冊、用 <code>opt -load</code> 載入。那是舊的 legacy pass manager 的寫法，<code>opt</code> 的最佳化 pipeline 已經不走那一套，照抄會編不過或載入後找不到 pass。這一頁全部是新版（New PM）的寫法。</span>。</p>
+  </section>
+
+  <section class="prose">
+    <h2>建一份自己的 opt</h2>
+    <p>系統套件裡的 <code>opt</code> 不適合拿來開發 pass：它通常沒開 assertions，用錯 API 時不會報錯，而是悄悄產生壞掉的 IR。自己從原始碼建一份，只建 <code>opt</code> 和測試要用的三個小工具：</p>
+    <pre class="code">sudo apt install git cmake ninja-build clang lld ccache python3-pip
+pip install lit
+
+git clone --depth 1 --branch llvmorg-23.1.8 \
+  https://github.com/llvm/llvm-project.git ~/dev/llvm-project
+cd ~/dev/llvm-project
+cmake -G Ninja -S llvm -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_ENABLE_ASSERTIONS=ON \
+  -DLLVM_TARGETS_TO_BUILD="X86;NVPTX" \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DLLVM_USE_LINKER=lld \
+  -DLLVM_CCACHE_BUILD=ON \
+  -DLLVM_PARALLEL_LINK_JOBS=1 \
+  -DLLVM_INCLUDE_BENCHMARKS=OFF \
+  -DLLVM_INCLUDE_EXAMPLES=OFF \
+  -DLLVM_INCLUDE_DOCS=OFF \
+  -DLLVM_ENABLE_BINDINGS=OFF
+ninja -C build opt FileCheck not count</pre>
+    <div class="table-wrap">
+      <table class="cmp opts">
+        <thead><tr><th>選項</th><th>為什麼</th></tr></thead>
+        <tbody>
+          <tr><td><code>--depth 1 --branch llvmorg-23.1.8</code></td><td>只抓一個 release 的快照，不抓完整歷史。</td></tr>
+          <tr><td><code>Release</code> 加 <code>LLVM_ENABLE_ASSERTIONS=ON</code></td><td>寫 pass 的標準設定：跑得快，用錯 API 時直接 assert 停下來。</td></tr>
+          <tr><td><code>LLVM_TARGETS_TO_BUILD="X86;NVPTX"</code></td><td>預設會建二十多個後端。只留本機的 X86，和之後產生 GPU 程式碼要用的 NVPTX。</td></tr>
+          <tr><td>不設 <code>LLVM_ENABLE_PROJECTS</code></td><td>不建 clang，建置時間少好幾倍。產生 <code>.ll</code> 用系統的 clang 就夠。</td></tr>
+          <tr><td><code>LLVM_USE_LINKER=lld</code></td><td>連結比 GNU ld 快，也比較省記憶體。</td></tr>
+          <tr><td><code>LLVM_CCACHE_BUILD=ON</code></td><td>編譯結果有快取，刪掉 <code>build/</code> 重建時不用從頭編。</td></tr>
+          <tr><td><code>LLVM_PARALLEL_LINK_JOBS=1</code></td><td>一次只連結一個執行檔，避免記憶體不夠被 OOM killer 殺掉。</td></tr>
+          <tr><td><code>ninja … opt FileCheck not count</code></td><td>只建這四個 target，不建全部。</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>在 4 核心、15 GB 記憶體的 Linux 機器上，這樣建大約 14 分鐘，原始碼加 <code>build/</code> 約 4 GB。建好後 <code>build/bin/opt --version</code> 會顯示 <code>Optimized build with assertions</code>。不需要 <code>ninja install</code>：之後的 CMake 專案直接把 <code>LLVM_DIR</code> 指到 <code>build/lib/cmake/llvm</code>。</p>
+  </section>
+
+  <section class="prose">
+    <h2>HelloWorld.cpp</h2>
+    <p>整個 plugin 只有一個檔案：</p>
+    <pre class="code numbered" id="src">#include "llvm/IR/Function.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Plugins/PassPlugin.h"
+#include "llvm/Support/raw_ostream.h"
+using namespace llvm;
+
+namespace {
+struct HelloWorld : PassInfoMixin&lt;HelloWorld&gt; {
+  PreservedAnalyses run(Function &amp;F, FunctionAnalysisManager &amp;) {
+    unsigned NumInsts = 0;
+    for (BasicBlock &amp;BB : F)
+      NumInsts += BB.size();
+
+    errs() &lt;&lt; "Hello from: " &lt;&lt; F.getName() &lt;&lt; "\n";
+    errs() &lt;&lt; "  number of arguments: " &lt;&lt; F.arg_size() &lt;&lt; "\n";
+    errs() &lt;&lt; "  basic blocks: " &lt;&lt; F.size()
+           &lt;&lt; ", instructions: " &lt;&lt; NumInsts &lt;&lt; "\n";
+    return PreservedAnalyses::all();
+  }
+  static bool isRequired() { return true; }
+};
+} // namespace
+
+extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo
+llvmGetPassPluginInfo() {
+  return {LLVM_PLUGIN_API_VERSION, "HelloWorld", LLVM_VERSION_STRING,
+          [](PassBuilder &amp;PB) {
+            PB.registerPipelineParsingCallback(
+                [](StringRef Name, FunctionPassManager &amp;FPM,
+                   ArrayRef&lt;PassBuilder::PipelineElement&gt;) {
+                  if (Name == "hello-world") {
+                    FPM.addPass(HelloWorld());
+                    return true;
+                  }
+                  return false;
+                });
+          }};
+}</pre>
+    <p>分成兩塊。第 9 到 22 行是 pass 本身，第 25 到 39 行是讓 <code>opt</code> 找到它的進入點。</p>
+    <ul>
+      <li><strong>pass 是一個有 <code>run()</code> 的 struct（第 9、10 行）。</strong>不用繼承虛擬基底類別，只要有 <code>run(Function &amp;, FunctionAnalysisManager &amp;)</code>，它就是一個 function pass；繼承 <code>PassInfoMixin</code> 只是補上取得 pass 名稱這類雜項。pass manager 會對模組裡每個有本體的函式各呼叫一次 <code>run()</code><span class="sn"><code>-passes=hello-world</code> 是 <code>-passes='function(hello-world)'</code> 的簡寫：<code>opt</code> 的最外層是以模組為單位的 pipeline，function pass 會被自動包進一個轉接器，由它走訪模組裡的函式。只有宣告、沒有本體的函式（例如 <code>declare i32 @puts(ptr)</code>）在轉接器那一層就略過了，所以 <code>run()</code> 裡不必再檢查 <code>F.isDeclaration()</code>。</span>。</li>
+      <li><strong><code>run()</code> 的內容（第 11 到 18 行）。</strong><code>Function</code> 可以直接用 range-for 走訪它的 basic block，<code>BB.size()</code> 是那個 block 的指令數，<code>F.size()</code> 是 block 數。輸出用 <code>errs()</code>，也就是 stderr，因為 stdout 是留給 <code>opt</code> 輸出 IR 用的。</li>
+      <li><strong>回傳值（第 19 行）。</strong><code>PreservedAnalyses</code> 告訴 pass manager：我跑完之後，先前算好的哪些分析結果還能用。這個 pass 沒改 IR，回傳 <code>all()</code>。後面有一節專門講它。</li>
+      <li><strong><code>isRequired()</code>（第 21 行）。</strong>沒有這一行，pass 遇到帶 <code>optnone</code> 屬性的函式會被跳過，而且不會有任何訊息。workbench 的第四個情境就是把它拿掉。</li>
+      <li><strong>進入點（第 25 到 39 行）。</strong><code>opt</code> 載入 <code>.so</code> 之後，會在裡面找 <code>llvmGetPassPluginInfo</code> 這個符號，所以要 <code>extern "C"</code>，名字才不會被 C++ 改掉。它回傳的結構裡有一個 callback，callback 再向 <code>PassBuilder</code> 登記一個 lambda：之後解析 <code>-passes=</code> 遇到 <code>hello-world</code> 這個名字，就建一個 <code>HelloWorld</code> 加進 pipeline<span class="sn">這個 lambda 實際上會被問不只一次：<code>PassBuilder</code> 要先判斷 pipeline 的第一個名字是哪一種 pass（模組、函式或迴圈），做法是拿一個用完就丟的 <code>FunctionPassManager</code> 試問一次，確定有人認領之後才正式解析。所以 lambda 裡除了 <code>addPass</code> 不要做別的事。</span>。兩層 callback 是因為時間點不同：載入 <code>.so</code> 時 <code>PassBuilder</code> 還不存在。</li>
+    </ul>
+    <p>第 4 行的標頭在 LLVM 23 才搬到 <code>llvm/Plugins/</code>，之前在 <code>llvm/Passes/PassPlugin.h</code><span class="sn">要讓同一份程式在新舊版本都能編，可以寫 <code>#if __has_include("llvm/Plugins/PassPlugin.h")</code> 分別引入兩個路徑。</span>。照舊教學寫會在這一行編不過。</p>
+    <p>建置用 CMake，重點是不連結任何 LLVM 函式庫：</p>
+    <pre class="code">cmake_minimum_required(VERSION 3.20)
+project(HelloWorld LANGUAGES CXX)
+
+find_package(LLVM REQUIRED CONFIG)
+message(STATUS "Using LLVM ${LLVM_PACKAGE_VERSION} from ${LLVM_DIR}")
+set(CMAKE_CXX_STANDARD 17)
+
+add_library(HelloWorld MODULE HelloWorld.cpp)   <span class="c"># MODULE：給 dlopen 用的 .so</span>
+target_include_directories(HelloWorld SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+separate_arguments(LLVM_DEFS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
+target_compile_definitions(HelloWorld PRIVATE ${LLVM_DEFS})
+if(NOT LLVM_ENABLE_RTTI)
+  target_compile_options(HelloWorld PRIVATE -fno-rtti)   <span class="c"># 和 LLVM 一致</span>
+endif()
+set_target_properties(HelloWorld PROPERTIES PREFIX "")   <span class="c"># HelloWorld.so，不要 lib 前綴</span></pre>
+    <pre class="code">cmake -G Ninja -S . -B build \
+  -DLLVM_DIR=$HOME/dev/llvm-project/build/lib/cmake/llvm \
+  -DCMAKE_CXX_COMPILER=clang++
+ninja -C build</pre>
+    <p><code>LLVM_DIR</code> 一定要給。沒給的話，<code>find_package</code> 會去找系統上裝的 LLVM，找到舊版也不會報錯，要到載入 plugin 時才出事。所以 <code>CMakeLists.txt</code> 裡印了一行 <code>Using LLVM …</code>，configure 時看一眼版本對不對。</p>
+    <p>拿來試的輸入是一小段 C，用系統的 clang 轉成 IR：</p>
+    <pre class="code">int square(int x) { return x * x; }
+
+int sum_to(int n) {
+  int s = 0;
+  for (int i = 1; i &lt;= n; ++i)
+    s += i;
+  return s;
+}
+
+int main(void) { return square(3) + sum_to(10); }</pre>
+    <p>下面的 workbench 把「產生 <code>demo.ll</code>，再用 <code>opt</code> 跑 pass」這兩行指令拆成一步一步。輸出和 IR 都是在 LLVM 23.1.8 上實際跑出來的。</p>
+  </section>
+
+  <section class="bench" aria-label="逐步執行 opt">
+    <div class="row">
+      <div class="presets" id="presets"><span class="lbl">情境</span></div>
+      <pre class="code cmd" id="cmd"></pre>
+      <p class="hint" id="hint"></p>
+    </div>
+    <div class="row">
+      <div class="controls" data-stepper>
+        <button type="button" data-step="reset">重來</button>
+        <button type="button" data-step="prev">上一步</button>
+        <button type="button" data-step="next" class="primary">下一步</button>
+        <button type="button" data-step="play">播放</button>
+        <input type="range" min="0" max="0" value="0" aria-label="步驟">
+        <span class="count"></span>
+      </div>
+    </div>
+    <div class="row work fp-work">
+      <div class="panel">
+        <div class="panel-head"><span>HelloWorld.cpp</span><span class="sub" id="code-sub"></span></div>
+        <pre class="pseudo" id="code"></pre>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>pipeline</span><span class="sub">-passes= 解析出來的 pass</span></div>
+        <div class="pipe" id="pipe"></div>
+        <div class="panel-head"><span>模組裡的函式</span><span class="sub">每個 pass 一欄</span></div>
+        <div class="fns" id="fns"></div>
+        <div class="panel-head"><span>目前函式的 IR</span><span class="sub" id="ir-sub"></span></div>
+        <pre class="pseudo ir" id="ir"></pre>
+        <div class="panel-head"><span>stderr</span><span class="sub">終端機上看到的</span></div>
+        <pre class="pseudo out" id="out"></pre>
+      </div>
+    </div>
+    <div class="row"><p class="say" id="say" aria-live="polite"></p></div>
+  </section>
+
+  <section class="prose">
+    <h2>mem2reg 前後差在哪</h2>
+    <p>第二個情境在 <code>hello-world</code> 前面多排了一個內建的 <code>mem2reg</code>，<code>sum_to</code> 的指令數從 22 變成 10。原因在 clang <code>-O0</code> 產生 IR 的方式：它不做任何分析，把每個區域變數和參數都放進一個 <code>alloca</code> 出來的 stack 位置，每次用到就 <code>load</code>，每次指定就 <code>store</code>。<code>sum_to</code> 有 <code>n</code>、<code>s</code>、<code>i</code> 三個變數，所以開頭有 3 個 <code>alloca</code>。</p>
+    <p><code>mem2reg</code> 做的事是把這些 stack 位置換成 <span class="term" data-def="static single assignment。每個名字只在一個地方被定義，用到它的地方不用再問「這是哪一次指定的值」。LLVM IR 裡 % 開頭的名字都符合這個規則。">SSA</span> 的值。<code>sum_to</code> 少了 3 個 <code>alloca</code>、5 個 <code>store</code>、6 個 <code>load</code>，多了 2 個 <code>phi</code>：22 − 14 + 2 = 10。在 workbench 裡走到那一步，可以直接對照前後的 IR。</p>
+    <p>多出來的兩個 <code>phi</code> 就是迴圈變數 <code>s</code> 和 <code>i</code>，都在 <code>%2</code> 這個 block，也就是迴圈每一輪開始檢查條件的地方。<code>%2</code> 有兩個前驅：一個是函式開頭（<code>%1</code>），一個是迴圈繞回來（<code>%6</code>）。同一個變數從兩條路各帶一個值過來，SSA 又規定每個名字只能定義一次，所以要用 <span class="term" data-def="寫成 phi 的指令，放在 block 開頭：依照控制流是從哪個前驅過來的，選出對應的那個值。">φ 節點</span>合併：<code>%.0 = phi i32 [ 1, %1 ], [ %7, %6 ]</code> 的意思是「從 <code>%1</code> 來就是 1，從 <code>%6</code> 來就是 <code>%7</code>」。</p>
+    <p>basic block 數沒有變，還是 5 個。φ 是插進既有的 block，<code>mem2reg</code> 不新增也不刪除 block 或分支，也就是不動 <span class="term" data-def="control-flow graph，控制流圖。節點是 basic block，邊是可能的跳轉。">CFG</span>。這件事在講 <code>PreservedAnalyses</code> 時還會用到。站內的 <a href="../../eac/cfg/">從線性 IR 建 CFG</a> 有 basic block 和 CFG 的逐步圖解。</p>
+    <p>第五個情境是同一條 pipeline，但 IR 是 <code>clang -O0</code> 直接產生的：<code>mem2reg</code> 三次都被跳過，數字還是 22。這是產生 <code>demo.ll</code> 時要多加 <code>-Xclang -disable-O0-optnone</code> 的原因，下一節說明。</p>
+  </section>
+
+  <section class="prose">
+    <h2>optnone 和 isRequired()</h2>
+    <p><code>clang -O0</code> 會在每個函式上加 <code>optnone</code> 屬性（同時加 <code>noinline</code>）。需要這個屬性，是因為 IR 本身不記錄當初是用哪個 <code>-O</code> 等級編的。<code>-O0</code> 產生的 IR 之後還可能進最佳化 pipeline：<span class="term" data-def="link-time optimization。連結時把各個編譯單元的 IR 合在一起再最佳化一次。">LTO</span> 時和 <code>-O2</code> 的模組合併，或有人直接拿它跑 <code>opt -O2</code>。<code>optnone</code> 把「不要最佳化這個函式」寫在函式上，跟著 IR 走。</p>
+    <p>pass manager 執行每個 pass 之前都會檢查：函式帶 <code>optnone</code>，而這個 pass 不是 required，就跳過。pass 預設都不是 required，要宣告 <code>static bool isRequired() { return true; }</code> 才是。該宣告的是為了正確性、而不是為了最佳化而必須跑的 pass：</p>
+    <ul>
+      <li><code>AlwaysInlinerPass</code>：<code>always_inline</code> 是語意上的要求，<code>-O0</code> 也得做。</li>
+      <li><code>VerifierPass</code>：檢查 IR 是否合法。</li>
+      <li>印出 IR 或分析結果的 printer pass。<code>hello-world</code> 屬於這一類，所以它宣告 required。</li>
+    </ul>
+    <p>麻煩在於跳過是安靜的。第四個情境裡 <code>opt</code> 什麼都沒印，結束碼是 0，看起來就像 pass 根本沒被載入。要確認是不是被跳過，加 <code>-debug-pass-manager</code>，它會列出每個 pass 對每個函式是執行還是跳過：</p>
+    <pre class="code">Skipping pass (anonymous namespace)::HelloWorld on sum_to due to optnone attribute</pre>
+    <p>反過來，之後寫真正做最佳化的 pass 時不該宣告 required，那樣才會尊重 <code>optnone</code>。這時測試用的 IR 就不能帶 <code>optnone</code>：手寫的 <code>.ll</code> 本來就沒有，從 C 產生的要加 <code>-Xclang -disable-O0-optnone</code>，讓 <code>-O0</code> 的 IR 保持「什麼都還沒最佳化」的樣子，但不帶這個屬性。</p>
+  </section>
+
+  <section class="prose">
+    <h2>PreservedAnalyses：回傳值在說什麼</h2>
+    <p>很多 pass 需要先算一些關於 IR 的資訊才能工作，例如 dominator tree 或迴圈結構。這些計算叫 <span class="term" data-def="只算資訊、不改 IR 的計算，例如 dominator tree、loop info。結果由 analysis manager 快取，需要的 pass 向它要。">analysis</span>，結果由 pass manager 快取，下一個 pass 要用時不必重算。快取的前提是 IR 沒變：一旦有 pass 改了 IR，依賴被改部分的結果就過期了。</p>
+    <p><code>run()</code> 回傳的 <code>PreservedAnalyses</code> 就是這個 pass 交給 pass manager 的清單：我跑完之後，哪些分析結果還有效。回傳型別永遠是它，變的是內容。</p>
+    <ul>
+      <li><strong>沒改 IR：</strong>回傳 <code>PreservedAnalyses::all()</code>，全部有效。<code>hello-world</code> 是這種。</li>
+      <li><strong>改了指令，但沒動 CFG：</strong>只看 CFG 的分析（dominator tree、loop info）還有效，其他的作廢。<code>mem2reg</code> 就是這樣回報的：
+        <pre class="code">PreservedAnalyses PA;
+PA.preserveSet&lt;CFGAnalyses&gt;();
+return PA;</pre>
+      </li>
+      <li><strong>連 CFG 都改了，或不確定：</strong>回傳 <code>PreservedAnalyses::none()</code>，全部作廢。</li>
+    </ul>
+    <p>回報錯誤的後果，兩個方向不對稱。改了 IR 卻回 <code>all()</code>，後面的 pass 會拿到過期的結果，裡面可能還指向已經刪掉的指令，結果是當機，或者更糟：安靜地產生錯的程式。沒改卻回 <code>none()</code>，只是多花時間重算。所以不確定時回 <code>none()</code> 是安全的選擇。</p>
+  </section>
+
+  <section class="prose">
+    <h2>plugin 為什麼要和 opt 用同一份 LLVM</h2>
+    <p>前面的 <code>CMakeLists.txt</code> 沒有 <code>target_link_libraries</code>。<code>HelloWorld.so</code> 用到的 LLVM 函式（<code>errs()</code>、<code>Function::getName()</code> 等等）在 <code>.so</code> 裡都是未定義的符號，用 <code>nm -D --undefined-only build/HelloWorld.so</code> 看得到；<code>ldd</code> 也顯示它不依賴任何 libLLVM。這些符號在執行時由 <code>opt</code> 提供：<code>opt</code> 執行檔自己匯出了三萬多個動態符號，<code>dlopen</code> 載入 plugin 時，plugin 的洞就由 <code>opt</code> 裡的定義補上。</p>
+    <p>不連結是故意的。連了，同一個行程裡就有兩份 LLVM，命令列選項的註冊表這類全域狀態各有一份，會重複註冊或互相衝突。</p>
+    <p>代價是 plugin 編譯時看的標頭，必須和執行時那個 <code>opt</code> 完全同一份。LLVM 大量的類別和 inline 函式寫在標頭裡，版本之間會自由增刪成員、改記憶體佈局，連同一版本開不開 assertions，某些類別的佈局都不同。LLVM 明確不承諾 C++ <span class="term" data-def="application binary interface。編好的二進位碼之間的約定：類別的記憶體佈局、函式怎麼呼叫、符號叫什麼名字。ABI 不同的兩份程式碼連在一起會算錯或當機。">ABI</span> 穩定，換取重構的自由。</p>
+    <p>拿系統套件的 LLVM 18 標頭編同一份 plugin，再讓自己建的 LLVM 23 <code>opt</code> 載入，會得到：</p>
+    <pre class="code">LLVM ERROR: Could not load library './HelloWorld.so': ./HelloWorld.so: undefined symbol: _ZN4llvm24DisableABIBreakingChecksE</pre>
+    <p>這是 LLVM 故意埋的檢查。每個引入 LLVM 標頭的檔案都會參考 <code>EnableABIBreakingChecks</code> 或 <code>DisableABIBreakingChecks</code> 其中一個符號，看編譯設定決定是哪個。自己建的 <code>opt</code> 開了 assertions，只定義 <code>Enable</code> 那個；套件版的標頭沒開，plugin 要的是 <code>Disable</code>，找不到就載入失敗。與其讓佈局不同的兩邊悄悄算錯，不如在載入時直接擋下來<span class="sn">進入點回傳的 <code>LLVM_PLUGIN_API_VERSION</code> 是另一道比較粗的檢查，只管 <code>PassPluginLibraryInfo</code> 這個結構本身的格式，<code>opt</code> 載入後會比對。上面這個錯誤發生在更早的 <code>dlopen</code> 階段。</span>。這個符號只擋得住 assertions 設定不同的情況；兩邊設定相同、版本不同時，可能要到執行中才當機。所以規則很簡單：換了 <code>opt</code>，plugin 就重編。</p>
+  </section>
+
+  <section class="prose">
+    <h2>用 lit 和 FileCheck 測試</h2>
+    <p>LLVM 的測試是一個個 <code>.ll</code> 檔，測試指令和預期結果都寫在註解裡。<span class="term" data-def="LLVM 的測試執行器：找出測試檔，執行裡面 RUN: 那一行的指令，看結束碼決定通過或失敗。">lit</span> 負責找出測試檔、執行 <code>RUN:</code> 那行指令；<span class="term" data-def="比對工具：從 stdin 讀輸出，檢查它是否依序符合檔案裡 CHECK: 開頭的每一行。">FileCheck</span> 負責比對輸出。看懂這個格式，之後讀 LLVM 自己的測試也是同一套。</p>
+    <pre class="code"><span class="c">; 每個有本體的函式都要印一次，宣告要跳過。</span>
+; RUN: opt -load-pass-plugin %shlibdir/HelloWorld%shlibext -passes=hello-world -disable-output %s 2&gt;&amp;1 | FileCheck %s
+
+; CHECK:      Hello from: max
+; CHECK-NEXT:   number of arguments: 2
+; CHECK-NEXT:   basic blocks: 3, instructions: 4
+define i32 @max(i32 %a, i32 %b) {
+entry:
+  %cmp = icmp sgt i32 %a, %b
+  br i1 %cmp, label %then, label %else
+then:
+  ret i32 %a
+else:
+  ret i32 %b
+}
+
+; CHECK-NOT: Hello from: puts
+declare i32 @puts(ptr)</pre>
+    <ul>
+      <li><code>%s</code> 是這個測試檔自己的路徑，所以同一個檔案既是 <code>opt</code> 的輸入，也是 FileCheck 的規則。<code>%shlibdir</code> 和 <code>%shlibext</code> 是專案的 <code>lit.cfg.py</code> 定義的代換，分別換成放 <code>.so</code> 的目錄和副檔名。</li>
+      <li><code>2&gt;&amp;1</code> 不能少：pass 印在 stderr，FileCheck 讀的是 stdin。</li>
+      <li><code>CHECK:</code> 要求這段文字出現在上一個匹配之後的某處；<code>CHECK-NEXT:</code> 要求緊接在下一行；<code>CHECK-NOT:</code> 要求在前後兩個匹配之間不出現；<code>CHECK-LABEL:</code> 用函式名這類不會重複的行把輸出切段，每段各自比對，失敗時訊息會指到正確的那一段。</li>
+      <li>比對的是子字串。<code>basic blocks: 5</code> 也會匹配 <code>basic blocks: 50</code>，要鎖住就寫成 <code>basic blocks: 5,</code>，或在行尾加 <code>{{$}}</code>。</li>
+    </ul>
+    <p><code>lit.cfg.py</code> 的重點只有幾行：</p>
+    <pre class="code">config.test_format = lit.formats.ShTest(execute_external=False)
+config.suffixes = [".ll"]
+config.environment["PATH"] = os.pathsep.join(
+    [config.llvm_tools_dir, config.environment.get("PATH", "")])   <span class="c"># 用自己建的 opt、FileCheck</span>
+config.substitutions.append(("%shlibdir", config.plugin_dir))
+config.substitutions.append(("%shlibext", config.shlib_ext))</pre>
+    <p><code>ShTest</code> 的參數要寫成 <code>execute_external=False</code>，讓 lit 用內建的 shell 執行 <code>RUN:</code> 行。舊範例常寫 <code>ShTest(True)</code>，lit 23 遇到會直接報錯。</p>
+    <p>值得為這個 pass 寫的測試有三種：</p>
+    <ul>
+      <li><strong>正向：</strong>像上面那樣，給一段手寫的 IR，檢查印出的數字。</li>
+      <li><strong>鎖住 <code>isRequired()</code>：</strong>一個帶 <code>attributes #0 = { noinline optnone }</code> 的函式，<code>CHECK: Hello from:</code> 它。有人把 <code>isRequired()</code> 拿掉時，<code>opt</code> 沒有輸出，FileCheck 會報 <code>FileCheck error: '&lt;stdin&gt;' is empty.</code>，測試失敗。</li>
+      <li><strong>反向：</strong><code>; RUN: not opt -passes=hello-world -disable-output %s 2&gt;&amp;1 | FileCheck %s</code>，不載入 plugin，預期 <code>opt</code> 失敗。<code>not</code> 把結束碼反過來，失敗才算通過；再 <code>CHECK: unknown pass name 'hello-world'</code> 確認是這個原因失敗的。</li>
+    </ul>
+    <p>實務上 <code>CHECK</code> 行常常不是手寫的。LLVM 附了 <code>llvm/utils/update_test_checks.py</code>，它執行 <code>RUN:</code> 行，照實際輸出產生 <code>CHECK</code>，LLVM 裡大量測試的開頭都有一行 <code>NOTE: Assertions have been autogenerated by …</code>。這種測試的作用是鎖住目前的行為，之後有人改動時會被發現；行為本身對不對，要靠人讀重新產生後的 diff 判斷。</p>
+  </section>
+
+  <section class="prose">
+    <h2>接著可以改的三件事</h2>
+    <p><strong>依 opcode 統計。</strong>除了總數，再印出每種指令各有幾條。走訪多一層，每條指令的 <code>getOpcodeName()</code> 當 key：</p>
+    <pre class="code">std::map&lt;StringRef, unsigned&gt; Counts;
+for (BasicBlock &amp;BB : F)
+  for (Instruction &amp;I : BB)
+    ++Counts[I.getOpcodeName()];
+
+for (const auto &amp;[Name, Count] : Counts)
+  errs() &lt;&lt; "    " &lt;&lt; Name &lt;&lt; ": " &lt;&lt; Count &lt;&lt; "\n";</pre>
+    <p>用 <code>std::map</code> 而不是 <code>unordered_map</code>，輸出才會照名稱排序，測試的 <code>CHECK-NEXT</code> 才寫得下去。<code>getOpcodeName()</code> 回傳的是靜態字串，所以直接用 <code>StringRef</code> 當 key，不必複製成 <code>std::string</code>。<code>mem2reg</code> 之後的 <code>sum_to</code> 會印出 <code>add: 2</code>、<code>br: 4</code>、<code>icmp: 1</code>、<code>phi: 2</code>、<code>ret: 1</code>，加起來是 10。</p>
+    <p><strong>印出 CFG。</strong>另外寫一個 pass <code>cfg-print</code>，對每個 basic block 印出名字、前驅數和後繼數。<code>run()</code> 的主體：</p>
+    <pre class="code">errs() &lt;&lt; "Function: " &lt;&lt; F.getName() &lt;&lt; "\n";
+for (BasicBlock &amp;BB : F) {
+  errs() &lt;&lt; "  ";
+  if (BB.hasName())
+    errs() &lt;&lt; BB.getName();
+  else
+    BB.printAsOperand(errs(), false);   <span class="c">// 沒有名字的 block 印成 %編號</span>
+  errs() &lt;&lt; ": preds=" &lt;&lt; pred_size(&amp;BB)
+         &lt;&lt; " succs=" &lt;&lt; succ_size(&amp;BB) &lt;&lt; "\n";
+}</pre>
+    <p><code>pred_size</code>、<code>succ_size</code> 在 <code>llvm/IR/CFG.h</code>。clang 產生的 block 沒有名字，<code>getName()</code> 會是空字串，要用 <code>printAsOperand</code> 印出 <code>%2</code> 這種編號。對 <code>mem2reg</code> 之後的 <code>sum_to</code> 跑，結果是：</p>
+    <pre class="code">Function: sum_to
+  %1: preds=0 succs=1
+  %2: preds=2 succs=2
+  %4: preds=1 succs=1
+  %6: preds=1 succs=1
+  %8: preds=1 succs=0</pre>
+    <p><code>%2</code> 的 <code>preds=2</code> 就是前面說的：迴圈檢查條件的那個 block 有兩個前驅，所以 φ 節點出現在那裡。一個細節：LLVM 不另外存前驅清單，<code>pred_size()</code> 每次呼叫都要走一遍才數得出來，不要放在迴圈條件裡反覆呼叫。</p>
+    <p><strong>讓 pass 自動跑在 <code>-O2</code> 裡。</strong>現在 <code>hello-world</code> 只有寫進 <code>-passes=</code> 才會跑。在進入點的 callback 裡多登記一個 <span class="term" data-def="預設 pipeline 上預留的插入位置，例如 pipeline 最開頭、vectorizer 之前、最佳化結束之後。plugin 在這些位置掛 callback，把自己的 pass 插進去。">extension point</span>：</p>
+    <pre class="code">PB.registerVectorizerStartEPCallback(
+    [](FunctionPassManager &amp;FPM, OptimizationLevel) {
+      FPM.addPass(HelloWorld());
+    });</pre>
+    <p>之後 <code>opt -passes='default&lt;O2&gt;'</code> 走到 vectorizer 之前就會執行它。這時 <code>sum_to</code> 印出來的是 3 個 basic block、15 條指令、1 個 <code>phi</code>，和單獨跑時的 5、22 或 <code>mem2reg</code> 之後的 5、10 都不一樣：pass 看到的是被排在它前面的最佳化改過的 IR。extension point 真正的用途是 <code>clang -fpass-plugin=HelloWorld.so</code>：用 clang 時沒有 <code>-passes=</code> 可以寫，pipeline 是 clang 依 <code>-O</code> 等級自己建的，plugin 要把 pass 放進去，只能事先掛在這些預留的位置上。</p>
+  </section>
+
+  <section class="prose">
+    <h2>結語</h2>
+    <p>一個 New PM 的 pass 是一個有 <code>run()</code> 的 struct，回傳值說明哪些分析結果還有效。plugin 是一個不連結 LLVM 的 <code>.so</code>，靠 <code>llvmGetPassPluginInfo</code> 把名字登記給 <code>PassBuilder</code>；它的 LLVM 符號全部由 <code>opt</code> 提供，所以一定要和那個 <code>opt</code> 用同一份 LLVM 編。pass 沒跑時先查兩件事：名字有沒有註冊到（會報 <code>unknown pass name</code>），以及是不是被 <code>optnone</code> 跳過（不會報任何東西，用 <code>-debug-pass-manager</code> 看）。</p>
+    <p>這個 pass 只讀 IR。系列的下一篇是常數折疊，開始動手改 IR：怎麼把一個值的使用者全部換成新的值、怎麼在走訪的同時安全地刪指令，以及改完之後 <code>PreservedAnalyses</code> 實際該怎麼填。</p>
+    <p>這一頁沒有講 analysis 怎麼取得（<code>run()</code> 的第二個參數 <code>FunctionAnalysisManager</code> 完全沒用到），也只寫了 function pass；以整個模組、迴圈或 call graph 為單位的 pass，以及怎麼把 pass 直接加進 LLVM 原始碼樹，都不在範圍內。</p>
+  </section>
+
+  <div class="read-done" data-read-toggle></div>
+
+  <p class="foot">來源：LLVM 文件〈Writing an LLVM Pass〉（New PM 版）、〈Using the New Pass Manager〉、〈FileCheck〉、〈lit〉；LLVM 23.1.8 原始碼 <code>llvm/tools/opt/optdriver.cpp</code>、<code>NewPMDriver.cpp</code>、<code>llvm/lib/Plugins/PassPlugin.cpp</code>、<code>llvm/lib/IR/PassManager.cpp</code>、<code>llvm/include/llvm/IR/PassInstrumentation.h</code>；Cornell CS 6120 Advanced Compilers 第 7 課〈LLVM〉。</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// 原始碼只寫一份：說明段落裡那個 <pre id="src">。這裡讀出來加行號，workbench 用同一份。
+const SRC = $('src').textContent.replace(/\n$/, '').split('\n');
+$('src').innerHTML = SRC.map((l, i) => `<span class="pl" data-n="${i + 1}">${esc(l) || ' '}</span>`).join('');
+const REQ_LINE = 21;
+
+// demo.c 的三個函式在 mem2reg 前後的 IR（clang 18 產生，opt 23.1.8 改寫）。
+const IR = {
+  square: {
+    args: 1,
+    before: [
+      'define dso_local i32 @square(i32 noundef %0) #0 {',
+      '  %2 = alloca i32, align 4',
+      '  store i32 %0, ptr %2, align 4',
+      '  %3 = load i32, ptr %2, align 4',
+      '  %4 = load i32, ptr %2, align 4',
+      '  %5 = mul nsw i32 %3, %4',
+      '  ret i32 %5',
+      '}',
+    ],
+    after: [
+      'define dso_local i32 @square(i32 noundef %0) #0 {',
+      '  %2 = mul nsw i32 %0, %0',
+      '  ret i32 %2',
+      '}',
+    ],
+    m2r: '<code>mem2reg</code> 把放參數的 <code>alloca</code> 連同 1 個 <code>store</code>、2 個 <code>load</code> 拿掉，乘法直接用參數 <code>%0</code>：6 條剩 2 條。',
+  },
+  sum_to: {
+    args: 1,
+    before: [
+      'define dso_local i32 @sum_to(i32 noundef %0) #0 {',
+      '  %2 = alloca i32, align 4',
+      '  %3 = alloca i32, align 4',
+      '  %4 = alloca i32, align 4',
+      '  store i32 %0, ptr %2, align 4',
+      '  store i32 0, ptr %3, align 4',
+      '  store i32 1, ptr %4, align 4',
+      '  br label %5',
+      '',
+      '5:                              ; preds = %13, %1',
+      '  %6 = load i32, ptr %4, align 4',
+      '  %7 = load i32, ptr %2, align 4',
+      '  %8 = icmp sle i32 %6, %7',
+      '  br i1 %8, label %9, label %16',
+      '',
+      '9:                              ; preds = %5',
+      '  %10 = load i32, ptr %4, align 4',
+      '  %11 = load i32, ptr %3, align 4',
+      '  %12 = add nsw i32 %11, %10',
+      '  store i32 %12, ptr %3, align 4',
+      '  br label %13',
+      '',
+      '13:                             ; preds = %9',
+      '  %14 = load i32, ptr %4, align 4',
+      '  %15 = add nsw i32 %14, 1',
+      '  store i32 %15, ptr %4, align 4',
+      '  br label %5, !llvm.loop !6',
+      '',
+      '16:                             ; preds = %5',
+      '  %17 = load i32, ptr %3, align 4',
+      '  ret i32 %17',
+      '}',
+    ],
+    after: [
+      'define dso_local i32 @sum_to(i32 noundef %0) #0 {',
+      '  br label %2',
+      '',
+      '2:                              ; preds = %6, %1',
+      '  %.01 = phi i32 [ 0, %1 ], [ %5, %6 ]',
+      '  %.0 = phi i32 [ 1, %1 ], [ %7, %6 ]',
+      '  %3 = icmp sle i32 %.0, %0',
+      '  br i1 %3, label %4, label %8',
+      '',
+      '4:                              ; preds = %2',
+      '  %5 = add nsw i32 %.01, %.0',
+      '  br label %6',
+      '',
+      '6:                              ; preds = %4',
+      '  %7 = add nsw i32 %.0, 1',
+      '  br label %2, !llvm.loop !6',
+      '',
+      '8:                              ; preds = %2',
+      '  ret i32 %.01',
+      '}',
+    ],
+    m2r: '<code>mem2reg</code> 拿掉 3 個 <code>alloca</code>、5 個 <code>store</code>、6 個 <code>load</code>，在迴圈開頭的 <code>%2</code> 補上 2 個 <code>phi</code>：22 − 14 + 2 = 10 條。<code>%.01</code> 是 <code>s</code>，<code>%.0</code> 是 <code>i</code>。basic block 還是 5 個。',
+  },
+  main: {
+    args: 0,
+    before: [
+      'define dso_local i32 @main() #0 {',
+      '  %1 = alloca i32, align 4',
+      '  store i32 0, ptr %1, align 4',
+      '  %2 = call i32 @square(i32 noundef 3)',
+      '  %3 = call i32 @sum_to(i32 noundef 10)',
+      '  %4 = add nsw i32 %2, %3',
+      '  ret i32 %4',
+      '}',
+    ],
+    after: [
+      'define dso_local i32 @main() #0 {',
+      '  %1 = call i32 @square(i32 noundef 3)',
+      '  %2 = call i32 @sum_to(i32 noundef 10)',
+      '  %3 = add nsw i32 %1, %2',
+      '  ret i32 %3',
+      '}',
+    ],
+    m2r: '<code>main</code> 開頭那個 <code>alloca</code> 只被 <code>store</code> 過、沒有人讀，<code>mem2reg</code> 把兩條一起拿掉：6 條剩 4 條。',
+  },
+};
+const FN = ['square', 'sum_to', 'main'];
+// basic block 數和指令數直接從上面的 IR 數出來，和 pass 的算法一致。
+function count(lines) {
+  const insts = lines.filter(l => l.startsWith('  ')).length;
+  const blocks = 1 + lines.filter(l => /^\d+:/.test(l)).length;
+  return { insts, blocks };
+}
+
+const PRESETS = [
+  { id: 'hello', label: 'hello-world', plugin: true, passes: ['hello-world'], optnone: false, required: true,
+    hint: '基本情況：<code>demo.ll</code> 不帶 <code>optnone</code>，pipeline 只有 <code>hello-world</code>。' },
+  { id: 'm2r', label: 'mem2reg,hello-world', plugin: true, passes: ['mem2reg', 'hello-world'], optnone: false, required: true,
+    hint: '前面多排一個內建的 <code>mem2reg</code>。看 <code>hello-world</code> 印出的數字怎麼變。' },
+  { id: 'optnone', label: 'IR 帶 optnone', plugin: true, passes: ['hello-world'], optnone: true, required: true,
+    hint: '產生 <code>demo.ll</code> 時沒加 <code>-Xclang -disable-O0-optnone</code>，三個函式都帶 <code>optnone</code>。' },
+  { id: 'noreq', label: '帶 optnone，拿掉 isRequired()', plugin: true, passes: ['hello-world'], optnone: true, required: false,
+    hint: '和上一個情境相同，但把第 21 行的 <code>isRequired()</code> 刪掉後重編 plugin。' },
+  { id: 'm2ropt', label: 'mem2reg 遇到 optnone', plugin: true, passes: ['mem2reg', 'hello-world'], optnone: true, required: true,
+    hint: '第二個情境的 pipeline，配上帶 <code>optnone</code> 的 IR。' },
+  { id: 'noplugin', label: '沒載入 plugin', plugin: false, passes: ['hello-world'], optnone: false, required: true,
+    hint: '指令少了 <code>-load-pass-plugin</code>。' },
+];
+
+function commandHtml(p) {
+  const P = '<span class="p">$ </span>';
+  const clang = p.optnone
+    ? 'clang -O0 -S -emit-llvm demo.c -o demo.ll'
+    : 'clang -O0 -Xclang -disable-O0-optnone -S -emit-llvm demo.c -o demo.ll';
+  const passes = p.passes.length > 1 ? `-passes='${p.passes.join(',')}'` : `-passes=${p.passes[0]}`;
+  const load = p.plugin ? '-load-pass-plugin build/HelloWorld.so ' : '';
+  const mark = (s, on) => on ? `<b>${esc(s)}</b>` : esc(s);
+  return P + mark(clang, p.optnone) + '\n'
+    + P + 'opt ' + esc(load) + mark(passes, p.passes.length > 1) + ' -disable-output demo.ll'
+    + (p.plugin ? '' : '   <b># 沒有 -load-pass-plugin</b>');
+}
+
+// 把一次 opt 執行攤成步驟。每一步是一張完整的快照。
+function buildTrace(p) {
+  const steps = [];
+  const st = {
+    loaded: false, module: false, pipeline: [], pipeNew: -1, pipeCur: -1,
+    fns: FN.map(name => ({ name, ver: 'before', chg: false, cells: [] })),
+    cur: -1, out: [], outNew: 0, err: false,
+  };
+  const emit = (lines, say) => {
+    steps.push({ lines, say, ...JSON.parse(JSON.stringify(st)) });
+    st.pipeNew = -1; st.outNew = 0;
+    st.fns.forEach(f => { f.chg = false; });
+  };
+  const print = (...ls) => { st.out.push(...ls); st.outNew = ls.length; };
+  const attr = p.optnone ? '三個函式都帶 <code>optnone</code> 屬性。' : '三個函式都不帶 <code>optnone</code>。';
+
+  emit([], '上面是在 shell 裡依序打的兩行指令。第一行用 clang 把 <code>demo.c</code> 轉成 IR，第二行啟動 <code>opt</code>。按「下一步」看 <code>opt</code> 啟動之後發生的事。');
+
+  if (p.plugin) {
+    st.loaded = true;
+    emit([25, 26], '<code>opt</code> 解析命令列，讀到 <code>-load-pass-plugin</code> 就 <code>dlopen</code> 這個 <code>.so</code>，在裡面找 <code>llvmGetPassPluginInfo</code> 這個符號並呼叫它。plugin 的程式碼從這一刻起才在 <code>opt</code> 的行程裡。');
+    emit([27, 28], '它回傳一個結構：API 版本、plugin 名稱、LLVM 版本字串，以及一個 callback。<code>opt</code> 確認 API 版本和自己的相同，把 callback 收起來，現在還不呼叫。');
+  } else {
+    emit([], '命令列裡沒有 <code>-load-pass-plugin</code>，沒有任何 <code>.so</code> 被載入。左邊這份程式碼根本不在 <code>opt</code> 的行程裡。');
+  }
+
+  st.module = true;
+  emit([], `<code>opt</code> 讀進 <code>demo.ll</code>，在記憶體裡建成一個 Module，裡面有 <code>square</code>、<code>sum_to</code>、<code>main</code>。${attr}`);
+
+  if (p.plugin) {
+    emit([28, 29], '<code>opt</code> 建立 <code>PassBuilder</code>，這時才呼叫剛才收起來的 callback。callback 用 <code>registerPipelineParsingCallback</code> 再交出一個 lambda（第 30 到 37 行）：之後解析 <code>-passes=</code> 遇到內建名稱以外的名字，<code>PassBuilder</code> 就拿來問它。');
+  } else {
+    emit([], '<code>opt</code> 建立 <code>PassBuilder</code>。沒有 plugin，就沒有人向它登記額外的 pass 名稱，它只認得內建的那些。');
+  }
+
+  for (const name of p.passes) {
+    if (name === 'mem2reg') {
+      st.pipeline.push(name); st.pipeNew = st.pipeline.length - 1;
+      emit([], '開始解析 <code>-passes=</code>。<code>mem2reg</code> 是內建名稱，<code>PassBuilder</code> 自己就認得，把對應的 <code>PromotePass</code> 加進 pipeline，不會問 plugin。');
+    } else if (p.plugin) {
+      st.pipeline.push(name); st.pipeNew = st.pipeline.length - 1;
+      emit([30, 32, 33, 34], `${p.passes.length > 1 ? '接著是' : '解析 <code>-passes=</code>：'}<code>hello-world</code> 不是內建名稱，<code>PassBuilder</code> 改問 plugin 登記的 lambda。<code>Name == "hello-world"</code> 成立，lambda 建一個 <code>HelloWorld</code> 加進 <code>FunctionPassManager</code>，回傳 true 表示這個名字它認領了。`);
+    } else {
+      st.err = true;
+      print("opt: unknown pass name 'hello-world'");
+      emit([], '解析 <code>-passes=</code>：<code>hello-world</code> 不是內建名稱，也沒有 plugin 的 lambda 可以問。<code>opt</code> 印出錯誤後結束，結束碼 1，一個函式都沒處理。<span class="warn">看到 <code>unknown pass name</code>，先檢查 <code>-load-pass-plugin</code> 有沒有寫、路徑對不對，再檢查 lambda 裡比對的名字和 <code>-passes=</code> 寫的是否一字不差。</span>');
+      return steps;
+    }
+  }
+
+  st.fns.forEach(f => { f.cells = p.passes.map(() => ''); });
+  let first = true;
+  FN.forEach((fname, fi) => {
+    const f = st.fns[fi];
+    st.cur = fi;
+    p.passes.forEach((name, pi) => {
+      st.pipeCur = pi;
+      const lead = first
+        ? '<span class="note">pipeline 開始執行。外層是函式、內層是 pass：對一個函式跑完整條 pipeline，才換下一個函式。</span>'
+        : '';
+      first = false;
+      if (name === 'mem2reg') {
+        if (p.optnone) {
+          f.cells[pi] = 'skip';
+          emit([], `輪到 <code>@${fname}</code>。它帶 <code>optnone</code>，而 <code>mem2reg</code> 不是 required 的 pass，pass manager 直接跳過，IR 原封不動。${lead}`);
+        } else {
+          f.ver = 'after'; f.chg = true; f.cells[pi] = 'done';
+          emit([], `輪到 <code>@${fname}</code>。${IR[fname].m2r}${lead}`);
+        }
+        return;
+      }
+      const c = count(IR[fname][f.ver]);
+      if (p.optnone && !p.required) {
+        f.cells[pi] = 'skip';
+        emit([REQ_LINE], `${pi === 0 ? `輪到 <code>@${fname}</code>。` : ''}執行每個 pass 之前，pass manager 先檢查：函式帶 <code>optnone</code>，這個 pass 是不是 required？這份 <code>HelloWorld</code> 沒有 <code>isRequired()</code>，預設不是，於是跳過。<code>run()</code> 沒有被呼叫，什麼都沒印。${lead}`);
+        return;
+      }
+      if (p.optnone) {
+        f.cells[pi] = 'run';
+        emit([REQ_LINE], `${pi === 0 ? `輪到 <code>@${fname}</code>。` : ''}執行每個 pass 之前，pass manager 先檢查：函式帶 <code>optnone</code>，這個 pass 是不是 required？<code>isRequired()</code> 回傳 true，所以照樣執行。${lead}`);
+      }
+      f.cells[pi] = 'run';
+      emit([10, 11, 12, 13], `${pi === 0 && !p.optnone ? `輪到 <code>@${fname}</code>。` : ''}pass manager 呼叫 <code>run()</code>，參數 <code>F</code> 就是 <code>@${fname}</code>。迴圈走過它的 ${c.blocks} 個 basic block，把每個 block 的指令數加起來：<code>NumInsts</code> = ${c.insts}。${p.optnone ? '' : lead}`);
+      print(`Hello from: ${fname}`, `  number of arguments: ${IR[fname].args}`, `  basic blocks: ${c.blocks}, instructions: ${c.insts}`);
+      f.cells[pi] = 'done';
+      emit([15, 16, 17, 18, 19], '印三行到 stderr，回傳 <code>PreservedAnalyses::all()</code>：這個 pass 沒有改 IR，先前算好的分析結果全部還有效。');
+    });
+  });
+
+  st.cur = -1; st.pipeCur = -1;
+  let tail = '';
+  if (p.id === 'm2r') tail = '<span class="note">和第一個情境比：<code>square</code> 從 6 條變 2 條，<code>sum_to</code> 從 22 條變 10 條，<code>main</code> 從 6 條變 4 條，basic block 數都沒變。</span>';
+  if (p.id === 'optnone') tail = '<span class="note">輸出和第一個情境完全相同。<code>optnone</code> 對 required 的 pass 沒有影響。</span>';
+  if (p.id === 'noreq') tail = '<span class="warn">stderr 是空的，結束碼卻是 0。沒有任何訊息說 pass 被跳過；加上 <code>-debug-pass-manager</code> 才會看到 <code>Skipping pass … due to optnone attribute</code>。</span>';
+  if (p.id === 'm2ropt') tail = '<span class="warn"><code>mem2reg</code> 三次都被跳過，<code>hello-world</code> 看到的還是原本的 22 條。想對 <code>-O0</code> 的 IR 跑最佳化 pass，產生 IR 時要加 <code>-Xclang -disable-O0-optnone</code>。</span>';
+  emit([], `三個函式都處理完了。<code>-disable-output</code> 讓 <code>opt</code> 不輸出 IR，行程結束，結束碼 0。${tail}`);
+  return steps;
+}
+
+/* ---------- 繪製 ---------- */
+const state = { preset: PRESETS[0], trace: [], k: 0 };
+
+function renderCode(s) {
+  const p = state.preset;
+  const on = new Set(s.lines);
+  const el = $('code');
+  el.classList.toggle('off', !s.loaded);
+  el.innerHTML = SRC.map((l, i) => {
+    const n = i + 1;
+    const cls = ['pl'];
+    if (on.has(n)) cls.push('on');
+    if (n === REQ_LINE && !p.required) cls.push('cut');
+    return `<span class="${cls.join(' ')}" data-n="${n}">${esc(l) || ' '}</span>`;
+  }).join('');
+  $('code-sub').textContent = !p.plugin ? '沒有被載入'
+    : !s.loaded ? '還沒被載入'
+    : !p.required ? '第 21 行已刪掉' : '';
+}
+
+function renderPipe(s) {
+  const el = $('pipe');
+  if (!s.pipeline.length) {
+    el.innerHTML = `<span class="none">${s.err ? '解析失敗，pipeline 是空的' : '還沒解析'}</span>`;
+    return;
+  }
+  el.innerHTML = s.pipeline.map((name, i) => {
+    const cls = ['pass'];
+    if (i === s.pipeNew) cls.push('new');
+    if (i === s.pipeCur) cls.push('cur');
+    return `<span class="${cls.join(' ')}">${esc(name)}</span>`;
+  }).join('<span class="arrow">→</span>');
+}
+
+const CELL = { '': '', run: '執行中', done: '已執行', skip: '跳過' };
+function renderFns(s) {
+  const el = $('fns');
+  if (!s.module) { el.innerHTML = '<div class="none">還沒讀進 demo.ll</div>'; return; }
+  const p = state.preset;
+  const cols = s.fns[0].cells.length ? p.passes : [];
+  let h = '<table><thead><tr><th>函式</th><th>optnone</th><th>block</th><th>指令</th>'
+    + cols.map(c => `<th>${esc(c)}</th>`).join('') + '</tr></thead><tbody>';
+  s.fns.forEach((f, i) => {
+    const c = count(IR[f.name][f.ver]);
+    h += `<tr class="${i === s.cur ? 'cur' : ''}"><td>@${f.name}</td><td>${p.optnone ? '有' : '—'}</td>`
+      + `<td>${c.blocks}</td><td class="${f.chg ? 'chg' : ''}">${c.insts}</td>`
+      + f.cells.map(v => `<td class="${v}">${CELL[v]}</td>`).join('') + '</tr>';
+  });
+  el.innerHTML = h + '</tbody></table>';
+}
+
+function renderIr(s) {
+  const el = $('ir');
+  if (s.cur < 0) {
+    el.innerHTML = `<span class="pl cm">${s.module && !s.err && s.pipeline.length && s.fns[0].cells.some(Boolean) ? '（執行結束）' : '（還沒輪到任何函式）'}</span>`;
+    $('ir-sub').textContent = '';
+    return;
+  }
+  const f = s.fns[s.cur];
+  const attrs = `; Function Attrs: noinline nounwind ${state.preset.optnone ? 'optnone ' : ''}uwtable`;
+  const lines = [attrs, ...IR[f.name][f.ver]];
+  el.innerHTML = lines.map((l, i) => {
+    const cls = ['pl'];
+    if (i === 0) cls.push('cm');
+    if (f.ver === 'after' && l.includes(' phi ')) cls.push('add');
+    return `<span class="${cls.join(' ')}">${esc(l) || ' '}</span>`;
+  }).join('');
+  $('ir-sub').textContent = `@${f.name}${f.ver === 'after' ? '，mem2reg 改寫後' : ''}`;
+  if (f.chg) el.scrollTop = 0;
+}
+
+function renderOut(s) {
+  const el = $('out');
+  if (!s.out.length) { el.innerHTML = '<span class="pl none">（沒有輸出）</span>'; return; }
+  const from = s.out.length - s.outNew;
+  el.innerHTML = s.out.map((l, i) => {
+    const cls = ['pl'];
+    if (s.err) cls.push('err');
+    else if (i >= from) cls.push('add');
+    return `<span class="${cls.join(' ')}">${esc(l)}</span>`;
+  }).join('');
+}
+
+function renderAll() {
+  const s = state.trace[state.k];
+  renderCode(s);
+  renderPipe(s);
+  renderFns(s);
+  renderIr(s);
+  renderOut(s);
+  $('say').innerHTML = s.say;
+}
+
+const stepper = site.stepper(document.querySelector('[data-stepper]'), {
+  onChange: k => { state.k = k; renderAll(); },
+});
+
+function choose(p) {
+  state.preset = p;
+  state.trace = buildTrace(p);
+  $('cmd').innerHTML = commandHtml(p);
+  $('hint').innerHTML = p.hint;
+  document.querySelectorAll('#presets button').forEach(b => b.classList.toggle('chosen', b.dataset.id === p.id));
+  stepper.setTotal(state.trace.length - 1);
+  stepper.set(0);
+}
+
+PRESETS.forEach(p => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.dataset.id = p.id;
+  b.textContent = p.label;
+  b.addEventListener('click', () => choose(p));
+  $('presets').appendChild(b);
+});
+choose(PRESETS[0]);
+</script>
+</body>
+</html>
