@@ -83,7 +83,7 @@ table.cmp { min-width: 34rem; }
 
   <section class="prose">
     <h2>RQX-59G 上的接法</h2>
-    <p>RQX-59G 有八個相機接頭，背後是四顆 MAX9296，每顆接兩顆相機，兩個輸入叫 <span class="term" data-def="MAX9296 有兩個 GMSL2 輸入，分別叫 link A 和 link B，各接一條同軸線、一顆相機。">link A 和 link B</span>。四顆解串器都掛在 Orin 的同一個 I²C 控制器（<code>c250000</code>，Linux 裡的 i2c-7），中間隔一顆 TCA9546 I²C mux：</p>
+    <p>RQX-59G 有八個相機接頭，背後是四顆 MAX9296，每顆接兩顆相機，兩個輸入叫 <span class="term" data-def="MAX9296 有兩個 GMSL2 輸入，分別叫 link A 和 link B，各接一條同軸線、一顆相機。">link A 和 link B</span>。四顆解串器都掛在 Orin 的同一個 I²C 控制器，中間隔一顆 TCA9546 I²C mux。RQX-59G 的 GMSL 板有兩種，接到哪個控制器不一樣；下圖是 ADLINK 板，driver v3.2.0 預設的就是這一種：</p>
 <pre class="code">Orin I²C 控制器 c250000（i2c-7）
 └─ TCA9546 mux @0x70
    ├─ 通道 0（bus 9）：MAX9296 @0x48 ─ link A：相機 1　link B：相機 2
@@ -92,7 +92,24 @@ table.cmp { min-width: 34rem; }
    └─ 通道 3（bus 12）：MAX9296 @0x48 ─ link A：相機 7　link B：相機 8
 
 每顆 MAX9296 的 CSI port A（4 lanes）→ Orin NVCSI 的 port 0、2、4、6</pre>
-    <p>這張圖已經是「位址撞在一起」問題的第一個解法。四顆 MAX9296 的 I²C 位址都是 <code>0x48</code>，同一條 bus 上放不下，所以用 mux 把它們拆到四條獨立的 bus 上。Linux 的 mux driver 會把每個通道登記成一條新的 bus（9 到 12），程式對 bus 9 說話時，driver 先把 mux 切到通道 0。</p>
+    <p>另一種是 Leopard 板。mux 後面的結構相同，但接到 Orin 的方式不同：</p>
+  </section>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th>ADLINK 板</th><th>Leopard 板</th></tr></thead>
+      <tbody>
+        <tr><td class="name">mux 所在的 I²C 控制器</td><td><code>c250000</code>（i2c-7）</td><td><code>c240000</code>（i2c-1）</td></tr>
+        <tr><td class="name">每顆 MAX9296 到 Orin 的 lane 數</td><td>4</td><td>2</td></tr>
+        <tr><td class="name">每條 lane 的速率</td><td>2.5 Gbps</td><td>1.5 Gbps</td></tr>
+        <tr><td class="name">device tree 的 <code>serdes_pix_clk_hz</code></td><td>625000000</td><td>187500000</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <section class="prose">
+    <p>拿 ADLINK 板的設定開 Leopard 板，driver 會到錯的 bus 上找解串器，一個 <code>/dev/video*</code> 都不會出現。TIER IV 的套件在 v1.5 到 v2.1.0 之間，產生 overlay 時會讀板子的識別碼，自動選其中一種；v2.2.0 改寫 overlay 產生程式以後只剩 ADLINK 板的設定，v3.2.0 也是，用 Leopard 板要自己改上表這幾項。</p>
+    <p>前面那張接線圖已經是「位址撞在一起」問題的第一個解法。四顆 MAX9296 的 I²C 位址都是 <code>0x48</code>，同一條 bus 上放不下，所以用 mux 把它們拆到四條獨立的 bus 上。Linux 的 mux driver 會把每個通道登記成一條新的 bus（圖裡是 9 到 12，實際編號依系統而定），程式對 bus 9 說話時，driver 先把 mux 切到通道 0。</p>
     <p>但每顆解串器後面那兩顆相機，還是在同一條 bus 上，而且兩顆相機裡的晶片一模一樣：</p>
   </section>
 
@@ -116,7 +133,7 @@ table.cmp { min-width: 34rem; }
 
   <section class="prose">
     <h2>整條路寫成步驟</h2>
-    <p>下面是 TIER IV driver 設定一顆相機、再開始串流的流程。前 8 步在開機載入 driver 時做，每顆相機各跑一次；後 4 步在程式打開 <code>/dev/video0</code> 開始串流時做。<span class="sn">四個 module 的載入順序由 <code>MODULE_SOFTDEP</code> 保證：<code>tier4_max9296</code>、<code>tier4_max9295</code>、<code>tier4_fpga</code> 先載入。但它們的 probe 只登記自己，不碰硬體；所有 I²C 動作都在 ISX021 的 probe 裡進行（<code>tier4_isx021_gmsl_serdes_setup</code>）。</span></p>
+    <p>下面是 TIER IV driver 設定一顆相機、再開始串流的流程。前 8 步在開機載入 driver 時做，每顆相機各跑一次；後 4 步在程式打開 <code>/dev/video0</code> 開始串流時做。步驟在兩種板子上都一樣，workbench 裡的 bus 編號和 lane 數以 ADLINK 板為例。<span class="sn">四個 module 的載入順序由 <code>MODULE_SOFTDEP</code> 保證：<code>tier4_max9296</code>、<code>tier4_max9295</code>、<code>tier4_fpga</code> 先載入。但它們的 probe 只登記自己，不碰硬體；所有 I²C 動作都在 ISX021 的 probe 裡進行（<code>tier4_isx021_gmsl_serdes_setup</code>）。</span></p>
 <pre class="code">1   driver 載入，ISX021 的 probe 依 device tree 設定這一顆相機
 2   經 I²C mux 選到這顆解串器所在的通道
 3   解串器只開這顆相機的 link，等 link lock
@@ -190,7 +207,7 @@ table.cmp { min-width: 34rem; }
 
   <section class="prose">
     <h2>兩路影像擠進一個 CSI port</h2>
-    <p>一顆 MAX9296 收兩顆相機的影像，但只用一個 4-lane 的 CSI port 送進 Orin。兩路影像在同一組線上交錯送出，接收端要靠 <span class="term" data-def="CSI-2 封包標頭裡的一個欄位，標明這個封包屬於哪一路影像。同一組 lane 上可以交錯送多路影像，接收端依這個欄位分開。">virtual channel</span> 分開。CSI-2 每個封包的第一個 byte 叫 Data Identifier，高 2 bit 是 virtual channel，低 6 bit 是 Data Type：</p>
+    <p>一顆 MAX9296 收兩顆相機的影像，但只用一個 CSI port 送進 Orin。兩路影像在同一組線上交錯送出，接收端要靠 <span class="term" data-def="CSI-2 封包標頭裡的一個欄位，標明這個封包屬於哪一路影像。同一組 lane 上可以交錯送多路影像，接收端依這個欄位分開。">virtual channel</span> 分開。CSI-2 每個封包的第一個 byte 叫 Data Identifier，高 2 bit 是 virtual channel，低 6 bit 是 Data Type：</p>
   </section>
 
   <div class="table-wrap">
@@ -223,13 +240,15 @@ table.cmp { min-width: 34rem; }
         <tr><td class="name">一顆 C1 的影像</td><td>1920 × 1280 像素 × 16 bit × 30 fps</td><td class="num">1.18 Gbps</td></tr>
         <tr><td class="name">一條 GMSL2 正向通道</td><td>晶片規格</td><td class="num">6 Gbps</td></tr>
         <tr><td class="name">兩顆相機加起來</td><td>1.18 × 2</td><td class="num">2.36 Gbps</td></tr>
-        <tr><td class="name">MAX9296 的 CSI port</td><td>4 lanes × 2.5 Gbps</td><td class="num">10 Gbps</td></tr>
+        <tr><td class="name">MAX9296 的 CSI port，ADLINK 板</td><td>4 lanes × 2.5 Gbps</td><td class="num">10 Gbps</td></tr>
+        <tr><td class="name">MAX9296 的 CSI port，Leopard 板</td><td>2 lanes × 1.5 Gbps</td><td class="num">3 Gbps</td></tr>
       </tbody>
     </table>
   </div>
 
   <section class="prose">
-    <p>YUV422 每個像素平均 16 bit。兩邊都還有很大的餘裕，這也是 driver 可以把八顆相機都設成 30 fps 的原因。<span class="sn">每條 lane 2.5 Gbps 來自 driver 設定的常數 <code>MAX9296_PHY1_CLK_2500MHZ</code>；RQX-59G 和其他非 Xavier 的平台都用這個值。</span>真正會先碰到上限的通常是 Orin 端：八路 1920×1280 加起來接近 10 Gbps，還要經過記憶體、ISP 或編碼器，這是另一個題目。</p>
+    <p>YUV422 每個像素平均 16 bit。同軸線上餘裕很大，差別在 CSI port：ADLINK 板只用掉四分之一左右，Leopard 板兩顆 C1 都跑 30 fps 就用掉約八成，而且這還沒算封包標頭和行與行之間的空檔。在 Leopard 板上換成解析度更高的相機，要先重算這張表，再決定降 fps 或一顆解串器只接一顆。<span class="sn">每條 lane 的速率由 driver 寫進 MAX9296。v3.2.0 用常數 <code>MAX9296_PHY1_CLK_2500MHZ</code>；v2.1.0 以前對這台機器用的是 <code>MAX9296_PHY1_CLK_1500MHZ</code>。它要和 <code>serdes_pix_clk_hz</code> 對得上：625 MHz × 16 bit ÷ 4 lanes = 2.5 Gbps，187.5 MHz × 16 bit ÷ 2 lanes = 1.5 Gbps。</span></p>
+    <p>在 ADLINK 板上，會先碰到上限的通常是 Orin 端：八路 1920×1280 加起來接近 10 Gbps，還要經過記憶體、ISP 或編碼器，這是另一個題目。</p>
   </section>
 
   <section class="prose">
@@ -254,9 +273,9 @@ table.cmp { min-width: 34rem; }
     <p>相機沒接時，driver 只在 probe 的那一刻試一次，之後不會再試。所以先接線再開機；開機後才補接的相機，要重新載入 driver 或重開機才會出現。<span class="sn">TIER IV 的 repo 裡有一個實驗性的熱插拔腳本（<code>scripts/common/hotplug/</code>），用 dtbocfg 在執行中套用 overlay、重新 probe。但它不改變「通電時不要插拔同軸線」這條規則。</span></p>
     <p>要在自己的機器上看，driver 裝好、相機接上後，可以用這幾個指令：</p>
 <pre class="code">$ sudo dmesg | grep -iE 'max929|isx021|gmsl'      # 每顆相機的 probe 過程
-$ i2cdetect -l | grep mux                          # mux 拆出來的 bus 9 到 12
+$ i2cdetect -l | grep mux                          # mux 拆出來的四條 bus
 $ v4l2-ctl --list-devices                          # 產生了哪些 video 裝置</pre>
-    <p>這台 RQX-59G 撰寫時還沒裝 driver，所以這裡不附輸出。可以先拿 workbench 裡每一步的說明，對照實際的 dmesg。</p>
+    <p>可以拿 workbench 裡每一步的說明，對照實際的 dmesg。</p>
   </section>
 
   <section class="prose">
@@ -267,7 +286,7 @@ $ v4l2-ctl --list-devices                          # 產生了哪些 video 裝�
 
   <div class="read-done" data-read-toggle></div>
 
-  <p class="foot">來源：TIER IV tier4_automotive_hdr_camera v3.2.0 原始碼（<code>src/tier4-camera-gmsl/tier4-isx021.c</code>、<code>tier4-max9295.c</code>、<code>tier4-max9296.c</code>、<code>tier4-gmsl-link.h</code>；<code>tools/dts_generator/make_overlay_dts_roscube-orin.py</code>、<code>dts_generator/camera.py</code>、<code>gmsl.py</code>）；Analog Devices MAX9295A、MAX9296A 公開產品資料；MIPI CSI-2 的封包標頭格式（Data Identifier）。</p>
+  <p class="foot">來源：TIER IV tier4_automotive_hdr_camera v3.2.0 原始碼（<code>src/tier4-camera-gmsl/tier4-isx021.c</code>、<code>tier4-max9295.c</code>、<code>tier4-max9296.c</code>、<code>tier4-gmsl-link.h</code>；<code>tools/dts_generator/make_overlay_dts_roscube-orin.py</code>、<code>archive/make_overlay_dts_roscube-orin.py</code>、<code>dts_generator/camera.py</code>、<code>gmsl.py</code>）；Analog Devices MAX9295A、MAX9296A 公開產品資料；MIPI CSI-2 的封包標頭格式（Data Identifier）。</p>
 </main>
 
 <script>
